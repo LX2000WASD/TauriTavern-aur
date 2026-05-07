@@ -101,6 +101,9 @@
             color: #fff;
         }
         body { padding-top: 28px !important; }
+        #top-bar { top: 28px !important; }
+        #sheld { top: calc(var(--topBarBlockSize) + 28px) !important; height: calc(100dvh - var(--topBarBlockSize) - 28px - 1px) !important; max-height: calc(100dvh - var(--topBarBlockSize) - 28px - 1px) !important; }
+        #top-settings-holder { margin-top: 28px !important; }
     </style>
     <div id="tt-custom-titlebar" data-tauri-drag-region>
         <span class="tt-title" data-tauri-drag-region>TauriTavern</span>
