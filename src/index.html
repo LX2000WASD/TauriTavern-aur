@@ -50,6 +50,78 @@
 </head>
 
 <body class="no-blur">
+    <!-- Custom titlebar for undecorated window -->
+    <style>
+        #tt-custom-titlebar {
+            position: fixed;
+            top: 0;
+            left: 0;
+            right: 0;
+            height: 28px;
+            background: rgba(30, 30, 35, 0.95);
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            z-index: 999999;
+            -webkit-user-select: none;
+            user-select: none;
+            -webkit-app-region: drag;
+        }
+        #tt-custom-titlebar .tt-title {
+            padding-left: 10px;
+            font-size: 12px;
+            color: #aaa;
+            pointer-events: none;
+        }
+        #tt-custom-titlebar .tt-controls {
+            display: flex;
+            height: 100%;
+            -webkit-app-region: no-drag;
+        }
+        #tt-custom-titlebar .tt-controls button {
+            width: 40px;
+            height: 100%;
+            border: none;
+            background: transparent;
+            color: #aaa;
+            font-size: 15px;
+            cursor: pointer;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 0;
+            margin: 0;
+        }
+        #tt-custom-titlebar .tt-controls button:hover {
+            background: rgba(255,255,255,0.1);
+            color: #ddd;
+        }
+        #tt-custom-titlebar .tt-controls .tt-close:hover {
+            background: #e81123;
+            color: #fff;
+        }
+        body { padding-top: 28px !important; }
+    </style>
+    <div id="tt-custom-titlebar" data-tauri-drag-region>
+        <span class="tt-title" data-tauri-drag-region>TauriTavern</span>
+        <div class="tt-controls">
+            <button class="tt-minimize" title="Minimize">&#x2500;</button>
+            <button class="tt-maximize" title="Maximize">&#x25A1;</button>
+            <button class="tt-close" title="Close">&#x2715;</button>
+        </div>
+    </div>
+    <script>
+        (function waitForTauri() {
+            if (window.__TAURI__ && window.__TAURI__.window) {
+                var w = window.__TAURI__.window.getCurrentWindow();
+                document.querySelector('.tt-minimize').onclick = function() { w.minimize(); };
+                document.querySelector('.tt-maximize').onclick = function() { w.toggleMaximize(); };
+                document.querySelector('.tt-close').onclick = function() { w.close(); };
+            } else {
+                setTimeout(waitForTauri, 200);
+            }
+        })();
+    </script>
     <div id="preloader"></div>
     <div id="bg1"></div>
     <div id="character_context_menu" class="hidden">
