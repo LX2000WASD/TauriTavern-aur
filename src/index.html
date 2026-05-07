@@ -124,6 +124,24 @@
                 setTimeout(waitForTauri, 200);
             }
         })();
+        // Resize cursor feedback for undecorated window (Tauri upstream bug workaround)
+        (function() {
+            var BORDER = 6;
+            document.addEventListener('mousemove', function(e) {
+                var x = e.clientX, y = e.clientY;
+                var w = window.innerWidth, h = window.innerHeight;
+                var l = x < BORDER, r = x > w - BORDER, t = y < BORDER, b = y > h - BORDER;
+                if (t && l) document.body.style.cursor = 'nw-resize';
+                else if (t && r) document.body.style.cursor = 'ne-resize';
+                else if (b && l) document.body.style.cursor = 'sw-resize';
+                else if (b && r) document.body.style.cursor = 'se-resize';
+                else if (l) document.body.style.cursor = 'w-resize';
+                else if (r) document.body.style.cursor = 'e-resize';
+                else if (t) document.body.style.cursor = 'n-resize';
+                else if (b) document.body.style.cursor = 's-resize';
+                else document.body.style.cursor = '';
+            });
+        })();
     </script>
     <div id="preloader"></div>
     <div id="bg1"></div>
