@@ -126,7 +126,7 @@
         })();
         // Resize cursor feedback for undecorated window (Tauri upstream bug workaround)
         (function() {
-            var BORDER = 6;
+            var BORDER = 8;
             document.addEventListener('mousemove', function(e) {
                 var x = e.clientX, y = e.clientY;
                 var w = window.innerWidth, h = window.innerHeight;
