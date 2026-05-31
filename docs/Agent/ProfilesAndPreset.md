@@ -4,6 +4,8 @@
 
 SillyTavern 的核心优势之一是 prompt/preset 的创作者自由。Agent Mode 必须继承这一点，但自由度要进入可维护的 runtime policy，而不是散落在字符串 prompt 中。
 
+当前已落地字段以 `ResolvedAgentProfile` 为准：`preset.mode` 支持 `currentPromptSnapshot` / `ref` / `none`，`preset.ref` 当前用于独立 OpenAI/chat-completion preset 组装；`model.mode` 支持 `currentPromptSnapshot` / `connectionRef` / `requiresConfiguration`，`connectionRef + modelId` 会通过 LLM Connection 解耦 preset source/model，`requiresConfiguration` 用于可分享 Profile 导入后的本机模型重绑。完整生产链路见 [PromptAssembly.md](PromptAssembly.md)。
+
 ## 1. Agent Profile
 
 Agent Profile 是：
@@ -65,9 +67,13 @@ Built-in defaults
 
 ### 1.3 Agent System Prompt Ownership
 
-`instructions.agentSystemPrompt` 只属于 Agent Profile：`null` 使用 runtime 默认值，非空字符串完整替换默认值。
+`instructions.agentSystemPrompt` 只属于 Agent Profile：`null` 使用 resolved profile 默认值，非空字符串完整替换默认值。
 
-Preset / PromptManager 中的 `agentSystemPrompt` 不是内容源，只是 Agent Mode 的位置锚点。前端 snapshot 必须在该位置放入一个内部 marker；Rust runtime 必须要求 marker 恰好出现一次，并在原位置替换为已解析的 Profile system prompt。Legacy Generation 必须移除 Agent-only 组件，不能看到 marker 或 Agent system prompt 内容。
+Preset / PromptManager 中的 `agentSystemPrompt` 不是内容源，而是 Agent Mode 的组装位置、enabled 状态与 role 契约。前端必须先解析 Agent Profile，再在该 PromptManager index materialize 真实 Agent system prompt；Rust runtime 只消费组装后的最终 messages，并 fail-fast 拒绝内部 marker 泄漏。Legacy Generation 必须移除 Agent-only 组件，不能看到 `agentSystemPrompt` 或 Agent system prompt 内容。
+
+### 1.4 Agent-facing Delegation Description
+
+`delegation.descriptionForAgents` 是给其它 Agent 选择调用对象时看的能力说明，不是给人类管理界面的营销文案。它应该用一两句话说明“什么时候找我、给我哪些 workspace path、我会返回什么形态”，例如“审阅 `output/scene.md` 的连续性并在 `summaries/notes.md` 返回问题列表；如要求修订，可直接编辑指定 `output/` 文件”。不要写 runtime id、物理路径、CAS/overwrite policy 或内部实现细节。
 
 ## 2. Preset Agent Schema
 
@@ -413,6 +419,7 @@ profile_switch_denied
   },
   "run": {
     "presentation": "foreground",
+    "directRunnable": true,
     "modelRetry": {
       "maxRetries": 3,
       "intervalMs": 3000

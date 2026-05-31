@@ -9,6 +9,7 @@ use crate::domain::repositories::chat_completion_repository::{
 
 use super::HttpChatCompletionRepository;
 use super::normalizers;
+use super::response_body::read_upstream_json_body;
 
 const PROVIDER_NAME: &str = "Google Vertex AI";
 
@@ -59,6 +60,7 @@ pub(super) async fn generate(
     };
 
     let request = HttpChatCompletionRepository::apply_extra_headers(request, &config.extra_headers);
+    let request = HttpChatCompletionRepository::apply_additional_headers(request, config);
 
     let response = request.send().await.map_err(|error| {
         HttpChatCompletionRepository::map_transport_error("Generation request failed", error)
@@ -73,9 +75,7 @@ pub(super) async fn generate(
         .await);
     }
 
-    let body = response.json::<Value>().await.map_err(|error| {
-        DomainError::InternalError(format!("Failed to parse generation JSON: {error}"))
-    })?;
+    let body = read_upstream_json_body(PROVIDER_NAME, "generate", response).await?;
 
     Ok(normalizers::normalize_gemini_response(body))
 }
@@ -123,6 +123,7 @@ pub(super) async fn generate_stream(
     };
 
     let request = HttpChatCompletionRepository::apply_extra_headers(request, &config.extra_headers);
+    let request = HttpChatCompletionRepository::apply_additional_headers(request, config);
 
     let response = request.send().await.map_err(|error| {
         HttpChatCompletionRepository::map_transport_error("Generation request failed", error)

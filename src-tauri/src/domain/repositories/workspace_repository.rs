@@ -15,6 +15,12 @@ pub struct WorkspaceFile {
     pub sha256: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct WorkspaceAppendResult {
+    pub file: WorkspaceFile,
+    pub previous_sha256: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkspaceEntryKind {
     File,
@@ -25,13 +31,19 @@ pub enum WorkspaceEntryKind {
 pub struct WorkspaceEntry {
     pub path: WorkspacePath,
     pub kind: WorkspaceEntryKind,
-    pub bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
 pub struct WorkspaceFileList {
     pub entries: Vec<WorkspaceEntry>,
     pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkspaceWriteGuard {
+    Unchecked,
+    MustNotExist,
+    MustMatchSha256(String),
 }
 
 #[async_trait]
@@ -53,6 +65,21 @@ pub trait WorkspaceRepository: Send + Sync {
         text: &str,
     ) -> Result<WorkspaceFile, DomainError>;
 
+    async fn write_text_guarded(
+        &self,
+        run_id: &str,
+        path: &WorkspacePath,
+        text: &str,
+        guard: WorkspaceWriteGuard,
+    ) -> Result<WorkspaceFile, DomainError>;
+
+    async fn append_text(
+        &self,
+        run_id: &str,
+        path: &WorkspacePath,
+        text: &str,
+    ) -> Result<WorkspaceAppendResult, DomainError>;
+
     async fn read_text(
         &self,
         run_id: &str,
@@ -66,11 +93,6 @@ pub trait WorkspaceRepository: Send + Sync {
         depth: usize,
         max_entries: usize,
     ) -> Result<WorkspaceFileList, DomainError>;
-
-    async fn prepare_persistent_changes(
-        &self,
-        run_id: &str,
-    ) -> Result<WorkspacePersistentChangeSet, DomainError>;
 
     async fn commit_persistent_changes(
         &self,

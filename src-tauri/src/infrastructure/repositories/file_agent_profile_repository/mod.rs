@@ -134,7 +134,7 @@ fn validate_profile_file_identity(
     file_id: &AgentProfileId,
     path: &Path,
 ) -> Result<(), DomainError> {
-    if profile.schema_version != AGENT_PROFILE_SCHEMA_VERSION {
+    if !is_supported_profile_schema_version(profile.schema_version) {
         return Err(DomainError::InvalidData(format!(
             "Unsupported Agent profile schemaVersion {} in {}",
             profile.schema_version,
@@ -158,6 +158,10 @@ fn validate_profile_file_identity(
     Ok(())
 }
 
+fn is_supported_profile_schema_version(version: u32) -> bool {
+    matches!(version, 1 | AGENT_PROFILE_SCHEMA_VERSION)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -168,11 +172,11 @@ mod tests {
     use crate::domain::models::agent::AgentRunPresentation;
     use crate::domain::models::agent::plan::{AgentPlanMode, AgentPlanPolicy};
     use crate::domain::models::agent::profile::{
-        AGENT_PROFILE_KIND, AGENT_PROFILE_SCHEMA_VERSION, AgentContextPolicy, AgentModelBinding,
-        AgentModelBindingMode, AgentOutputArtifact, AgentOutputArtifactTarget, AgentOutputPolicy,
-        AgentPresetBinding, AgentPresetBindingMode, AgentProfileDefinition, AgentProfileId,
-        AgentProfileInstructions, AgentRunPolicy, AgentSkillPolicy, AgentToolPolicy,
-        AgentWorkspacePolicy,
+        AGENT_PROFILE_KIND, AGENT_PROFILE_SCHEMA_VERSION, AgentContextPolicy,
+        AgentDelegationPolicy, AgentModelBinding, AgentModelBindingMode, AgentOutputArtifact,
+        AgentOutputArtifactTarget, AgentOutputPolicy, AgentPresetBinding, AgentPresetBindingMode,
+        AgentProfileDefinition, AgentProfileId, AgentProfileInstructions, AgentRunPolicy,
+        AgentSkillPolicy, AgentToolPolicy, AgentWorkspacePolicy,
     };
     use crate::domain::repositories::agent_profile_repository::AgentProfileRepository;
 
@@ -229,12 +233,16 @@ mod tests {
             },
             model: AgentModelBinding {
                 mode: AgentModelBindingMode::CurrentPromptSnapshot,
+                connection_ref: None,
+                model_id: None,
             },
             run: AgentRunPolicy {
                 presentation: AgentRunPresentation::Background,
+                direct_runnable: true,
                 model_retry: Default::default(),
             },
             context: AgentContextPolicy::default(),
+            delegation: AgentDelegationPolicy::default(),
             instructions: AgentProfileInstructions {
                 agent_system_prompt: None,
             },

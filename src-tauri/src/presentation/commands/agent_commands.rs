@@ -8,11 +8,14 @@ use tauri::State;
 use crate::app::AppState;
 use crate::application::dto::agent_dto::{
     AgentCancelRunDto, AgentListProfilesResultDto, AgentListToolSpecsResultDto,
-    AgentLoadProfileResultDto, AgentModelTurnDisplayDto, AgentProfileIdDto,
+    AgentLoadProfileResultDto, AgentModelTurnDisplayDto, AgentPreparePromptAssemblyDto,
+    AgentPreparePromptAssemblyResultDto, AgentProfileIdDto, AgentPromptAssemblyBrokerRequestDto,
     AgentPruneChatPersistentStatesDto, AgentPruneChatPersistentStatesResultDto, AgentReadEventsDto,
-    AgentReadEventsResultDto, AgentReadModelTurnDto, AgentReadWorkspaceFileDto,
-    AgentResolveChatCommitDto, AgentRunHandleDto, AgentSaveProfileDto, AgentStartRunDto,
-    AgentWorkspaceFileDto,
+    AgentReadEventsResultDto, AgentReadModelTurnDto, AgentReadPromptAssemblyRequestDto,
+    AgentReadWorkspaceFileDto, AgentResolveChatCommitDto,
+    AgentResolvePersistentStateMetadataUpdateDto, AgentResolvePromptAssemblyDto,
+    AgentResolveSystemPromptDto, AgentResolveSystemPromptResultDto, AgentRunHandleDto,
+    AgentSaveProfileDto, AgentStartRunDto, AgentWorkspaceFileDto,
 };
 use crate::application::errors::ApplicationError;
 use crate::application::services::agent_workspace_lifecycle_service::AgentChatWorkspaceTarget;
@@ -32,6 +35,37 @@ pub async fn start_agent_run(
         .start_run(dto)
         .await
         .map_err(map_command_error("Failed to start agent run"))
+}
+
+#[tauri::command]
+pub async fn prepare_agent_prompt_assembly(
+    dto: AgentPreparePromptAssemblyDto,
+    app_state: State<'_, Arc<AppState>>,
+) -> Result<AgentPreparePromptAssemblyResultDto, CommandError> {
+    log_command("prepare_agent_prompt_assembly");
+
+    let profile = app_state
+        .prompt_assembly_service
+        .resolve_profile(
+            dto.profile_id.as_deref(),
+            app_state.agent_runtime_service.tool_specs(),
+        )
+        .await
+        .map_err(map_command_error(
+            "Failed to resolve agent profile for prompt assembly",
+        ))?;
+    let visible_tools = app_state
+        .agent_runtime_service
+        .visible_tool_specs(&profile)
+        .map_err(map_command_error(
+            "Failed to resolve agent prompt assembly tool surface",
+        ))?;
+
+    app_state
+        .prompt_assembly_service
+        .prepare_frontend_prompt_assembly(dto, profile, &visible_tools)
+        .await
+        .map_err(map_command_error("Failed to prepare agent prompt assembly"))
 }
 
 #[tauri::command]
@@ -57,6 +91,23 @@ pub async fn list_agent_tool_specs(
     Ok(AgentListToolSpecsResultDto {
         tools: app_state.agent_runtime_service.tool_specs().to_vec(),
     })
+}
+
+#[tauri::command]
+pub async fn resolve_agent_system_prompt(
+    dto: AgentResolveSystemPromptDto,
+    app_state: State<'_, Arc<AppState>>,
+) -> Result<AgentResolveSystemPromptResultDto, CommandError> {
+    log_command("resolve_agent_system_prompt");
+
+    app_state
+        .agent_runtime_service
+        .resolve_agent_system_prompt(dto.profile_id.as_deref())
+        .await
+        .map(|agent_system_prompt| AgentResolveSystemPromptResultDto {
+            agent_system_prompt,
+        })
+        .map_err(map_command_error("Failed to resolve agent system prompt"))
 }
 
 #[tauri::command]
@@ -160,6 +211,22 @@ pub async fn read_agent_model_turn(
 }
 
 #[tauri::command]
+pub async fn read_agent_prompt_assembly_request(
+    dto: AgentReadPromptAssemblyRequestDto,
+    app_state: State<'_, Arc<AppState>>,
+) -> Result<AgentPromptAssemblyBrokerRequestDto, CommandError> {
+    log_command("read_agent_prompt_assembly_request");
+
+    app_state
+        .agent_runtime_service
+        .read_prompt_assembly_request(dto)
+        .await
+        .map_err(map_command_error(
+            "Failed to read agent prompt assembly request",
+        ))
+}
+
+#[tauri::command]
 pub async fn resolve_agent_chat_commit(
     dto: AgentResolveChatCommitDto,
     app_state: State<'_, Arc<AppState>>,
@@ -171,6 +238,36 @@ pub async fn resolve_agent_chat_commit(
         .resolve_chat_commit(dto)
         .await
         .map_err(map_command_error("Failed to resolve agent chat commit"))
+}
+
+#[tauri::command]
+pub async fn resolve_agent_prompt_assembly(
+    dto: AgentResolvePromptAssemblyDto,
+    app_state: State<'_, Arc<AppState>>,
+) -> Result<(), CommandError> {
+    log_command("resolve_agent_prompt_assembly");
+
+    app_state
+        .agent_runtime_service
+        .resolve_prompt_assembly(dto)
+        .await
+        .map_err(map_command_error("Failed to resolve agent prompt assembly"))
+}
+
+#[tauri::command]
+pub async fn resolve_agent_persistent_state_metadata_update(
+    dto: AgentResolvePersistentStateMetadataUpdateDto,
+    app_state: State<'_, Arc<AppState>>,
+) -> Result<(), CommandError> {
+    log_command("resolve_agent_persistent_state_metadata_update");
+
+    app_state
+        .agent_runtime_service
+        .resolve_persistent_state_metadata_update(dto)
+        .await
+        .map_err(map_command_error(
+            "Failed to resolve agent persistent state metadata update",
+        ))
 }
 
 #[tauri::command]

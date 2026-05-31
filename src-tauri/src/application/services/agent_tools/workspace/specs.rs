@@ -47,7 +47,7 @@ pub(in crate::application::services::agent_tools) fn workspace_read_file_spec() 
         name: WORKSPACE_READ_FILE.to_string(),
         model_name: MODEL_WORKSPACE_READ_FILE.to_string(),
         title: "Workspace Read File".to_string(),
-        description: "Read a visible UTF-8 Agent workspace file with line numbers. Fully read a file before using workspace_apply_patch on it; partial reads are only for inspection.".to_string(),
+        description: "Read a visible UTF-8 Agent workspace file with line numbers. Read the exact text you want to replace before using workspace_apply_patch; if a patch fails, fully read the file before retrying. `path` MUST refer to a regular file (e.g. `persist/MEMORY.md`), NOT a directory or workspace root (`persist`, `output`, ...). Call workspace_list_files first when you do not know which file to open.".to_string(),
         input_schema: json!({
             "type": "object",
             "additionalProperties": false,
@@ -124,7 +124,7 @@ pub(in crate::application::services::agent_tools) fn workspace_write_file_spec()
         name: WORKSPACE_WRITE_FILE.to_string(),
         model_name: MODEL_WORKSPACE_WRITE_FILE.to_string(),
         title: "Workspace Write File".to_string(),
-        description: "Write complete UTF-8 text to a writable Agent workspace file.".to_string(),
+        description: "Write UTF-8 text to a writable Agent workspace file. mode replace writes the complete file. mode append adds content exactly to the end and creates the file when missing; include a leading newline in content when you want a new line.".to_string(),
         input_schema: json!({
             "type": "object",
             "additionalProperties": false,
@@ -135,7 +135,12 @@ pub(in crate::application::services::agent_tools) fn workspace_write_file_spec()
                 },
                 "content": {
                     "type": "string",
-                    "description": "Complete UTF-8 file content."
+                    "description": "Complete UTF-8 file content for replace, or the exact suffix to add for append."
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["replace", "append"],
+                    "description": "replace writes the complete file; append adds content to the end, creating the file if missing. Defaults to replace."
                 }
             },
             "required": ["path", "content"]
@@ -151,7 +156,7 @@ pub(in crate::application::services::agent_tools) fn workspace_apply_patch_spec(
         name: WORKSPACE_APPLY_PATCH.to_string(),
         model_name: MODEL_WORKSPACE_APPLY_PATCH.to_string(),
         title: "Workspace Apply Patch".to_string(),
-        description: "Apply a precise single-file string replacement. The file must have been fully read with workspace_read_file or created by workspace_write_file in this run. old_string must match exactly and uniquely unless replace_all is true.".to_string(),
+        description: "Apply a precise single-file string replacement. old_string must come from text you already read with workspace_read_file or from a file you created/replaced in this run. old_string must match exactly and uniquely unless replace_all is true. If a patch fails, fully read the file before retrying.".to_string(),
         input_schema: json!({
             "type": "object",
             "additionalProperties": false,
@@ -208,7 +213,7 @@ pub(in crate::application::services::agent_tools) fn workspace_commit_spec() -> 
         name: WORKSPACE_COMMIT.to_string(),
         model_name: MODEL_WORKSPACE_COMMIT.to_string(),
         title: "Workspace Commit".to_string(),
-        description: "Commit a workspace text file to the current chat message. With no arguments, replace the current run message with output/main.md. append adds the file text to the same message, creating it when this run has not committed yet.".to_string(),
+        description: "Commit a workspace text file to the current chat message. With no arguments, replace the current run message with output/main.md. append adds the file text to the same message, creating it when this run has not committed yet. You may keep editing and commit again as needed; after the final commit, call workspace_finish to close the run. Do not reply in plain text as the final answer.".to_string(),
         input_schema: json!({
             "type": "object",
             "additionalProperties": false,

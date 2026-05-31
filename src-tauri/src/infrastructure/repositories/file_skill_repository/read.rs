@@ -1,17 +1,19 @@
 use std::fs;
 use std::path::PathBuf;
 
+use super::FileSkillRepository;
 use super::package::{collect_skill_files, sha256_hex};
 use super::paths::{normalize_skill_path, validate_skill_name};
-use super::{DEFAULT_READ_MAX_CHARS, FileSkillRepository, MAX_READ_CHARS};
 use crate::domain::errors::DomainError;
 use crate::domain::models::skill::{
-    SkillFileKind, SkillFileRef, SkillReadRequest, SkillReadResult, SkillSearchHit,
-    SkillSearchRequest, SkillSearchResult,
+    DEFAULT_SKILL_READ_FALLBACK_MAX_CHARS, SkillFileKind, SkillFileRef, SkillReadRequest,
+    SkillReadResult, SkillScope, SkillSearchHit, SkillSearchRequest, SkillSearchResult,
 };
+use crate::domain::text_metrics::TextMetrics;
 use crate::domain::text_search::PreparedTextSearch;
 
 struct SkillTextFile {
+    scope: SkillScope,
     name: String,
     path: String,
     content: String,
@@ -23,7 +25,9 @@ struct SkillTextFile {
 struct SelectedText {
     content: String,
     chars: usize,
+    words: usize,
     total_chars: usize,
+    total_words: usize,
     start_char: usize,
     end_char: usize,
     total_lines: usize,
@@ -36,27 +40,28 @@ pub(super) async fn read_skill_file(
     repository: &FileSkillRepository,
     request: SkillReadRequest,
 ) -> Result<SkillReadResult, DomainError> {
-    let requested_chars = request.max_chars.unwrap_or(DEFAULT_READ_MAX_CHARS);
+    let requested_chars = request
+        .max_chars
+        .unwrap_or(DEFAULT_SKILL_READ_FALLBACK_MAX_CHARS);
     if requested_chars == 0 {
         return Err(DomainError::InvalidData(
             "max_chars must be greater than 0".to_string(),
         ));
     }
-    if requested_chars > MAX_READ_CHARS {
-        return Err(DomainError::InvalidData(format!(
-            "max_chars must be <= {MAX_READ_CHARS}"
-        )));
-    }
 
-    let file = read_skill_text_file(repository, &request.name, &request.path).await?;
+    let file =
+        read_skill_text_file(repository, &request.scope, &request.name, &request.path).await?;
     let selected = select_text(&file.content, &request, requested_chars)?;
 
     Ok(SkillReadResult {
+        scope: file.scope,
         name: file.name,
         path: file.path,
         content: selected.content,
         chars: selected.chars,
+        words: selected.words,
         total_chars: selected.total_chars,
+        total_words: selected.total_words,
         start_char: selected.start_char,
         end_char: selected.end_char,
         total_lines: selected.total_lines,
@@ -86,7 +91,9 @@ pub(super) async fn search_skill_files(
         ));
     }
 
-    let skill_root = repository.installed_skill_root(&name).await?;
+    let skill_root = repository
+        .installed_skill_root(&request.scope, &name)
+        .await?;
     let files = collect_skill_files(&skill_root)?;
     let path_filter = request
         .path
@@ -117,7 +124,7 @@ pub(super) async fn search_skill_files(
             skipped_files += 1;
             continue;
         }
-        let file = read_text_file_at(&skill_root, &name, &file_ref)?;
+        let file = read_text_file_at(&skill_root, &request.scope, &name, &file_ref)?;
         searched_files += 1;
         hits.extend(
             search
@@ -154,6 +161,7 @@ pub(super) async fn search_skill_files(
         .sum::<usize>();
 
     Ok(SkillSearchResult {
+        scope: request.scope,
         name,
         query: query.to_string(),
         hits,
@@ -166,12 +174,13 @@ pub(super) async fn search_skill_files(
 
 async fn read_skill_text_file(
     repository: &FileSkillRepository,
+    scope: &SkillScope,
     name: &str,
     path: &str,
 ) -> Result<SkillTextFile, DomainError> {
     let name = validate_skill_name(name)?;
     let path = normalize_skill_path(path)?;
-    let skill_root = repository.installed_skill_root(&name).await?;
+    let skill_root = repository.installed_skill_root(scope, &name).await?;
     let file_ref = SkillFileRef {
         path,
         kind: SkillFileKind::Text,
@@ -179,11 +188,12 @@ async fn read_skill_text_file(
         size_bytes: 0,
         sha256: String::new(),
     };
-    read_text_file_at(&skill_root, &name, &file_ref)
+    read_text_file_at(&skill_root, scope, &name, &file_ref)
 }
 
 fn read_text_file_at(
     skill_root: &PathBuf,
+    scope: &SkillScope,
     name: &str,
     file_ref: &SkillFileRef,
 ) -> Result<SkillTextFile, DomainError> {
@@ -246,6 +256,7 @@ fn read_text_file_at(
     let sha256 = sha256_hex(&bytes);
 
     Ok(SkillTextFile {
+        scope: scope.clone(),
         name: name.to_string(),
         path: path.clone(),
         content,
@@ -278,7 +289,7 @@ fn select_text(
         ));
     }
 
-    let total_chars = text.chars().count();
+    let total_metrics = TextMetrics::from_text(text);
     let lines = if text.is_empty() {
         Vec::new()
     } else {
@@ -287,18 +298,19 @@ fn select_text(
     let total_lines = lines.len();
 
     if uses_char_range {
-        return select_char_range(text, total_chars, total_lines, request, max_chars);
+        return select_char_range(text, total_metrics, total_lines, request, max_chars);
     }
-    select_line_range(total_chars, &lines, request, max_chars)
+    select_line_range(total_metrics, &lines, request, max_chars)
 }
 
 fn select_char_range(
     text: &str,
-    total_chars: usize,
+    total_metrics: TextMetrics,
     total_lines: usize,
     request: &SkillReadRequest,
     max_chars: usize,
 ) -> Result<SelectedText, DomainError> {
+    let total_chars = total_metrics.chars;
     let start_char = request.start_char.unwrap_or(0);
     if total_chars > 0 && start_char >= total_chars {
         return Err(DomainError::InvalidData(format!(
@@ -313,11 +325,13 @@ fn select_char_range(
 
     let end_char = start_char.saturating_add(max_chars).min(total_chars);
     let content = slice_chars(text, start_char, end_char);
-    let chars = content.chars().count();
+    let selected_metrics = TextMetrics::from_text(&content);
     Ok(SelectedText {
         content,
-        chars,
+        chars: selected_metrics.chars,
+        words: selected_metrics.words,
         total_chars,
+        total_words: total_metrics.words,
         start_char,
         end_char,
         total_lines,
@@ -328,11 +342,12 @@ fn select_char_range(
 }
 
 fn select_line_range(
-    total_chars: usize,
+    total_metrics: TextMetrics,
     lines: &[&str],
     request: &SkillReadRequest,
     max_chars: usize,
 ) -> Result<SelectedText, DomainError> {
+    let total_chars = total_metrics.chars;
     let total_lines = lines.len();
     let start_line = request.start_line.unwrap_or(1);
     if start_line > total_lines.max(1) {
@@ -354,6 +369,7 @@ fn select_line_range(
     let selected_total_chars = selected.chars().count();
     let returned_chars = selected_total_chars.min(max_chars);
     let content = selected.chars().take(returned_chars).collect::<String>();
+    let selected_metrics = TextMetrics::from_text(&content);
     let start_char = if start_line <= 1 {
         0
     } else {
@@ -362,12 +378,14 @@ fn select_line_range(
             .map(|line| line.chars().count() + 1)
             .sum()
     };
-    let end_char = start_char + content.chars().count();
+    let end_char = start_char + selected_metrics.chars;
 
     Ok(SelectedText {
         content,
-        chars: returned_chars,
+        chars: selected_metrics.chars,
+        words: selected_metrics.words,
         total_chars,
+        total_words: total_metrics.words,
         start_char,
         end_char,
         total_lines,

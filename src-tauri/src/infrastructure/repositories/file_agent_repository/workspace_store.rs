@@ -3,15 +3,16 @@ use serde_json::Value;
 use tokio::fs;
 
 use super::FileAgentRepository;
-use super::fs_tree::{workspace_file_from_text, workspace_path_from_run_dir};
+use super::fs_tree::{sha256_hex, workspace_file_from_text, workspace_path_from_run_dir};
 use super::paths::validate_workspace_root_path;
-use crate::domain::errors::DomainError;
+use crate::domain::errors::{DomainError, WorkspaceWriteConflictKind};
 use crate::domain::models::agent::profile::ResolvedAgentProfile;
 use crate::domain::models::agent::{
     AgentRun, WorkspaceManifest, WorkspacePath, WorkspacePersistentChangeSet,
 };
 use crate::domain::repositories::workspace_repository::{
-    WorkspaceEntry, WorkspaceEntryKind, WorkspaceFile, WorkspaceFileList, WorkspaceRepository,
+    WorkspaceAppendResult, WorkspaceEntry, WorkspaceEntryKind, WorkspaceFile, WorkspaceFileList,
+    WorkspaceRepository, WorkspaceWriteGuard,
 };
 use crate::infrastructure::persistence::file_system::{
     replace_file_with_fallback, unique_temp_path,
@@ -82,7 +83,21 @@ impl WorkspaceRepository for FileAgentRepository {
         path: &WorkspacePath,
         text: &str,
     ) -> Result<WorkspaceFile, DomainError> {
+        self.write_text_guarded(run_id, path, text, WorkspaceWriteGuard::Unchecked)
+            .await
+    }
+
+    async fn write_text_guarded(
+        &self,
+        run_id: &str,
+        path: &WorkspacePath,
+        text: &str,
+        guard: WorkspaceWriteGuard,
+    ) -> Result<WorkspaceFile, DomainError> {
         let target = self.safe_workspace_path(run_id, path, true).await?;
+        let _guard = self.acquire_workspace_write_lock(&target).await;
+        ensure_target_is_not_directory(&target, path).await?;
+        verify_workspace_write_guard(&target, path, guard).await?;
         let temp_path = unique_temp_path(&target, "workspace.txt");
         fs::write(&temp_path, text.as_bytes())
             .await
@@ -98,12 +113,49 @@ impl WorkspaceRepository for FileAgentRepository {
         workspace_file_from_text(path.clone(), text.to_string())
     }
 
+    async fn append_text(
+        &self,
+        run_id: &str,
+        path: &WorkspacePath,
+        text: &str,
+    ) -> Result<WorkspaceAppendResult, DomainError> {
+        let target = self.safe_workspace_path(run_id, path, true).await?;
+        let _guard = self.acquire_workspace_write_lock(&target).await;
+        ensure_target_is_not_directory(&target, path).await?;
+        let existing = read_existing_workspace_text(&target).await?;
+        let previous_sha256 = existing.as_ref().map(|text| sha256_hex(text.as_bytes()));
+        let updated = match existing {
+            Some(mut existing) => {
+                existing.push_str(text);
+                existing
+            }
+            None => text.to_string(),
+        };
+        let temp_path = unique_temp_path(&target, "workspace.txt");
+        fs::write(&temp_path, updated.as_bytes())
+            .await
+            .map_err(|error| {
+                DomainError::InternalError(format!(
+                    "Failed to write workspace temp file {}: {}",
+                    temp_path.display(),
+                    error
+                ))
+            })?;
+        replace_file_with_fallback(&temp_path, &target).await?;
+
+        Ok(WorkspaceAppendResult {
+            file: workspace_file_from_text(path.clone(), updated)?,
+            previous_sha256,
+        })
+    }
+
     async fn read_text(
         &self,
         run_id: &str,
         path: &WorkspacePath,
     ) -> Result<WorkspaceFile, DomainError> {
         let target = self.safe_workspace_path(run_id, path, false).await?;
+        ensure_target_is_not_directory(&target, path).await?;
         let text = fs::read_to_string(&target).await.map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
                 DomainError::NotFound(format!("Workspace file not found: {}", path.as_str()))
@@ -197,7 +249,6 @@ impl WorkspaceRepository for FileAgentRepository {
                 entries.push(WorkspaceEntry {
                     path: workspace_path_from_run_dir(&run_dir, &dir)?,
                     kind: WorkspaceEntryKind::File,
-                    bytes: Some(metadata.len()),
                 });
                 continue;
             }
@@ -249,7 +300,6 @@ impl WorkspaceRepository for FileAgentRepository {
                     entries.push(WorkspaceEntry {
                         path,
                         kind: WorkspaceEntryKind::Directory,
-                        bytes: None,
                     });
                     if level < depth {
                         stack.push((child, level + 1));
@@ -258,7 +308,6 @@ impl WorkspaceRepository for FileAgentRepository {
                     entries.push(WorkspaceEntry {
                         path,
                         kind: WorkspaceEntryKind::File,
-                        bytes: Some(metadata.len()),
                     });
                 }
             }
@@ -284,13 +333,6 @@ impl WorkspaceRepository for FileAgentRepository {
         Ok(WorkspaceFileList { entries, truncated })
     }
 
-    async fn prepare_persistent_changes(
-        &self,
-        run_id: &str,
-    ) -> Result<WorkspacePersistentChangeSet, DomainError> {
-        self.compute_persistent_changes(run_id).await
-    }
-
     async fn commit_persistent_changes(
         &self,
         run_id: &str,
@@ -298,5 +340,89 @@ impl WorkspaceRepository for FileAgentRepository {
         let _guard = self.persist_lock.lock().await;
         let changes = self.compute_persistent_changes(run_id).await?;
         self.commit_persistent_state(run_id, changes).await
+    }
+}
+
+/// Reject calls that target an existing directory at `target`. The OS error
+/// for `read_to_string` on a directory (EISDIR / "Is a directory") used to
+/// bubble up as `DomainError::InternalError`, surfaced to the model as a
+/// non-retryable `agent.internal_error`. The repository now returns a typed
+/// domain error and leaves model-facing recovery advice to the tool layer.
+async fn ensure_target_is_not_directory(
+    target: &std::path::Path,
+    workspace_path: &WorkspacePath,
+) -> Result<(), DomainError> {
+    match fs::symlink_metadata(target).await {
+        Ok(metadata) if metadata.file_type().is_dir() => Err(
+            DomainError::workspace_path_is_directory(workspace_path.as_str()),
+        ),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(DomainError::InternalError(format!(
+            "Failed to inspect workspace path {}: {}",
+            target.display(),
+            error
+        ))),
+    }
+}
+
+async fn verify_workspace_write_guard(
+    target: &std::path::Path,
+    workspace_path: &WorkspacePath,
+    guard: WorkspaceWriteGuard,
+) -> Result<(), DomainError> {
+    match guard {
+        WorkspaceWriteGuard::Unchecked => Ok(()),
+        WorkspaceWriteGuard::MustNotExist => match read_existing_workspace_text(target).await? {
+            Some(text) => {
+                let current = workspace_file_from_text(workspace_path.clone(), text)?;
+                Err(DomainError::workspace_write_conflict(
+                    workspace_path.as_str(),
+                    WorkspaceWriteConflictKind::AlreadyExists {
+                        actual_sha256: current.sha256,
+                    },
+                ))
+            }
+            None => Ok(()),
+        },
+        WorkspaceWriteGuard::MustMatchSha256(expected_sha256) => {
+            match read_existing_workspace_text(target).await? {
+                Some(text) => {
+                    let current = workspace_file_from_text(workspace_path.clone(), text)?;
+                    if current.sha256 == expected_sha256 {
+                        Ok(())
+                    } else {
+                        Err(DomainError::workspace_write_conflict(
+                            workspace_path.as_str(),
+                            WorkspaceWriteConflictKind::Stale {
+                                expected_sha256,
+                                actual_sha256: Some(current.sha256),
+                            },
+                        ))
+                    }
+                }
+                None => Err(DomainError::workspace_write_conflict(
+                    workspace_path.as_str(),
+                    WorkspaceWriteConflictKind::Stale {
+                        expected_sha256,
+                        actual_sha256: None,
+                    },
+                )),
+            }
+        }
+    }
+}
+
+async fn read_existing_workspace_text(
+    target: &std::path::Path,
+) -> Result<Option<String>, DomainError> {
+    match fs::read_to_string(target).await {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(DomainError::InternalError(format!(
+            "Failed to read workspace file {} for write guard: {}",
+            target.display(),
+            error
+        ))),
     }
 }

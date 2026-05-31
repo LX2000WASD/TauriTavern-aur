@@ -39,6 +39,12 @@ impl From<DomainError> for ApplicationError {
             DomainError::InternalError(msg) => ApplicationError::InternalError(msg),
             DomainError::RateLimited { message } => ApplicationError::RateLimited(message),
             DomainError::Transient(msg) => ApplicationError::Transient(msg),
+            DomainError::WorkspacePathIsDirectory { path } => {
+                ApplicationError::ValidationError(format!("Workspace path is a directory: {path}"))
+            }
+            DomainError::WorkspaceWriteConflict { kind, .. } => {
+                ApplicationError::ValidationError(format!("Workspace write conflict: {kind}"))
+            }
         }
     }
 }

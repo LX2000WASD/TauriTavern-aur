@@ -1,5 +1,6 @@
 import { displayToolName } from './run-tool-labels.js';
 import { translateAgentSystem as tr } from './i18n.js';
+import { textMetricsSummary, totalTextMetricsSummary } from './run-text-metrics.js';
 import { presentAgentRunFailure } from '../../../tauritavern/agent/agent-error-presenter.js';
 
 const DETAIL_TEXT_LIMIT = 40000;
@@ -32,6 +33,9 @@ export function formatModelTurnDetail(target, turn) {
     const fields = [
         field(tr('timelineDetailFieldRound'), turn?.round ?? target.round),
     ];
+    if (target.invocationId) {
+        fields.push(field(tr('timelineDetailFieldInvocation'), target.invocationId));
+    }
     const provider = turn?.provider || {};
     if (provider.source || provider.format) {
         fields.push(field(tr('timelineDetailFieldProvider'), [provider.source, provider.format].filter(Boolean).join(' / ')));
@@ -41,11 +45,25 @@ export function formatModelTurnDetail(target, turn) {
     }
 
     const blocks = [];
+    if (target.type === 'modelTurn' && typeof turn?.assistant?.text === 'string' && turn.assistant.text.trim()) {
+        addBlock(blocks, 'timelineAssistantText', turn.assistant.text, DETAIL_TEXT_LIMIT, turn.assistant.truncated === true, {
+            kind: 'assistant',
+            meta: textMetricsSummary({
+                chars: turn.assistant.totalChars,
+                words: turn.assistant.totalWords,
+            }),
+        });
+    }
     for (const item of Array.isArray(turn?.reasoning) ? turn.reasoning : []) {
         addBlock(blocks, 'timelineReasoning', item.text, DETAIL_TEXT_LIMIT, item.truncated === true, {
             kind: 'reasoning',
             defaultOpen: false,
             meta: reasoningMeta(item),
+        });
+    }
+    if (target.type === 'modelTurn' && Array.isArray(turn?.toolCalls) && turn.toolCalls.length > 0) {
+        addBlock(blocks, 'timelineModelToolCalls', renderModelToolCalls(turn.toolCalls), NESTED_TEXT_LIMIT, false, {
+            defaultOpen: false,
         });
     }
 
@@ -54,6 +72,54 @@ export function formatModelTurnDetail(target, turn) {
         path: target.showPath ? turn?.modelResponsePath || '' : '',
         fields,
         blocks,
+    };
+}
+
+export function formatSubAgentTaskDetail(target) {
+    const fields = [];
+    const actions = [];
+    const childInvocationId = String(target.childInvocationId || '').trim();
+
+    if (target.targetProfileId) {
+        fields.push(field(tr('timelineDetailFieldAgent'), target.targetProfileId));
+    }
+    if (target.status) {
+        fields.push(field(tr('timelineDetailFieldStatus'), target.status));
+    }
+    if (target.workspaceKey) {
+        fields.push(field(tr('timelineDetailFieldWorkspace'), target.workspaceKey));
+    }
+    if (target.taskId) {
+        fields.push(field(tr('timelineDetailFieldTask'), target.taskId));
+    }
+    if (childInvocationId) {
+        fields.push(field(tr('timelineDetailFieldInvocation'), childInvocationId));
+        actions.push({
+            kind: 'openSubAgent',
+            labelKey: 'timelineActionOpenSubAgent',
+            hintKey: 'timelineActionOpenSubAgentHint',
+            icon: 'fa-up-right-from-square',
+            invocationId: childInvocationId,
+        });
+    }
+    if (target.error) {
+        fields.push(field(tr('timelineDetailFieldErrorCode'), target.error));
+    }
+
+    const blocks = [];
+    if (target.summaryRef) {
+        addBlock(blocks, 'timelineSubAgentSummary', target.summaryRef);
+    }
+    if (target.resultRef) {
+        addBlock(blocks, 'timelineSubAgentResult', target.resultRef);
+    }
+
+    return {
+        labelKey: target.labelKey,
+        path: '',
+        fields,
+        blocks,
+        actions,
     };
 }
 
@@ -82,6 +148,10 @@ export function formatPatchDiffDetail(target, file) {
     if (target.replacements != null) {
         fields.push(field(tr('timelineDetailFieldReplacements'), target.replacements));
     }
+    const metrics = textMetricsSummary(target);
+    if (metrics) {
+        fields.push(field(tr('timelineDetailFieldTextMetrics'), metrics));
+    }
     if (args.replace_all === true) {
         fields.push(field(tr('timelineDetailFieldReplaceAll'), tr('timelineDetailStatusYes')));
     }
@@ -103,17 +173,69 @@ export function formatPatchDiffDetail(target, file) {
 }
 
 export function formatRunFailureDetail(target) {
+    if (target?.event?.type === 'run_partial_success') {
+        return formatRunPartialSuccessDetail(target);
+    }
+
     const presentation = presentAgentRunFailure(target.event);
     const fields = [];
     const blocks = [];
+    const actions = [];
 
     if (presentation.code) {
         fields.push(field(tr('timelineDetailFieldErrorCode'), presentation.code));
     }
     fields.push(field(tr('timelineDetailFieldRetryable'), String(presentation.retryable)));
+    fields.push(field(tr('timelineDetailFieldUserRetryable'), String(presentation.userRetryable)));
     addBlock(blocks, 'timelineResultText', presentation.message);
     if (presentation.technicalMessage && presentation.technicalMessage !== presentation.message) {
         addBlock(blocks, 'timelineTechnicalMessage', presentation.technicalMessage, DETAIL_TEXT_LIMIT, false, {
+            defaultOpen: false,
+        });
+    }
+
+    if (presentation.userRetryable) {
+        actions.push({
+            kind: 'retry',
+            labelKey: 'timelineActionRetry',
+            hintKey: 'timelineActionRetryHint',
+            icon: 'fa-rotate-right',
+        });
+    }
+
+    return {
+        labelKey: target.labelKey,
+        path: '',
+        fields,
+        blocks,
+        actions,
+    };
+}
+
+function formatRunPartialSuccessDetail(target) {
+    const payload = target?.event?.payload || {};
+    const fields = [];
+    const blocks = [];
+    const code = String(payload.code || '').trim();
+    const message = String(payload.message || '').trim();
+    const technicalMessage = String(payload.technicalMessage || message).trim();
+    const preservedCommitCount = Number(payload.preservedCommitCount);
+
+    if (code) {
+        fields.push(field(tr('timelineDetailFieldErrorCode'), code));
+    }
+    if (Number.isInteger(preservedCommitCount)) {
+        fields.push(field(tr('timelineDetailFieldPreservedCommits'), String(preservedCommitCount)));
+    }
+    fields.push(field(tr('timelineDetailFieldRetryable'), 'false'));
+    fields.push(field(tr('timelineDetailFieldUserRetryable'), 'false'));
+
+    addBlock(blocks, 'timelinePartialSuccessMessage', tr('timelinePartialSuccessDetail'));
+    if (message) {
+        addBlock(blocks, 'timelineResultText', message);
+    }
+    if (technicalMessage && technicalMessage !== message) {
+        addBlock(blocks, 'timelineTechnicalMessage', technicalMessage, DETAIL_TEXT_LIMIT, false, {
             defaultOpen: false,
         });
     }
@@ -123,6 +245,7 @@ export function formatRunFailureDetail(target) {
         path: '',
         fields,
         blocks,
+        actions: [],
     };
 }
 
@@ -175,6 +298,14 @@ function formatToolResultSection(target, file, result) {
     };
 }
 
+function renderModelToolCalls(toolCalls) {
+    return toolCalls.map((call, index) => {
+        const name = displayToolName(call.name || call.modelName);
+        const id = call.callId ? ` ${call.callId}` : '';
+        return `${index + 1}. ${name}${id}`;
+    }).join('\n');
+}
+
 function addToolResultSummaryFields(fields, result, structured) {
     if (result.isError) {
         fields.push(field(tr('timelineDetailFieldStatus'), tr('timelineDetailStatusError')));
@@ -199,6 +330,11 @@ function addToolResultSummaryFields(fields, result, structured) {
 
     if (Array.isArray(structured.hits)) {
         fields.push(field(tr('timelineDetailFieldMatches'), String(structured.hits.length)));
+    }
+
+    const metrics = textMetricsSummary(structured);
+    if (metrics) {
+        fields.push(field(tr('timelineDetailFieldTextMetrics'), metrics));
     }
 }
 
@@ -247,10 +383,12 @@ function toolContentForDisplay(result) {
 }
 
 function formatTextFileSection(target, file, text) {
+    const metrics = textMetricsSummary(target) || textMetricsSummary(file);
+    const fields = metrics ? [field(tr('timelineDetailFieldTextMetrics'), metrics)] : [];
     return {
         labelKey: target.labelKey,
         path: file?.path || target.path,
-        fields: [],
+        fields,
         blocks: [
             textBlock('timelineContent', text),
         ],
@@ -262,10 +400,12 @@ function renderHits(hits) {
         const path = hit.path || hit.ref || hit.refId || 'result';
         const range = hit.startLine && hit.endLine ? ` L${hit.startLine}-L${hit.endLine}` : '';
         const score = Number.isFinite(Number(hit.score)) ? ` score ${Number(hit.score).toFixed(2)}` : '';
+        const metrics = textMetricsSummary(hit);
+        const metric = metrics ? ` ${metrics}` : '';
         const snippet = typeof hit.snippet === 'string' && hit.snippet.trim()
             ? `\n${indentLines(hit.snippet.trim())}`
             : '';
-        return `${index + 1}. ${path}${range}${score}${snippet}`;
+        return `${index + 1}. ${path}${range}${score}${metric}${snippet}`;
     }).join('\n\n');
 }
 
@@ -370,8 +510,9 @@ function reasoningMeta(item) {
     if (typeof item?.source === 'string' && item.source.trim()) {
         parts.push(item.source.trim());
     }
-    if (Number.isFinite(Number(item?.bytes)) && Number(item.bytes) > 0) {
-        parts.push(tr('timelineBytes', { count: Number(item.bytes) }));
+    const metrics = totalTextMetricsSummary(item);
+    if (metrics) {
+        parts.push(metrics);
     }
     return parts.join(' · ');
 }

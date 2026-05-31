@@ -327,7 +327,7 @@ checkpoints/
       ...
 ```
 
-`checkpoint.json`：
+`checkpoint.json` 是内部实现元数据，不作为 Agent/UI payload；其中的 `bytes` 仅服务于存储体积、清理与完整性边界：
 
 ```json
 {
@@ -464,6 +464,15 @@ plan/
 summaries/
 persist/
 ```
+
+return-mode child invocation 与请求它的 Agent 使用同一套逻辑 workspace path。runtime 不再把 `summaries/` / `scratch/` 映射到 child 私有目录，也不再暴露 `summaries/parent/` 或 `summaries/agents/` 这类虚拟目录。
+
+child 的 workspace 差异只剩两个：
+
+- 工具面：return-mode child 不能 `workspace.commit` / `workspace.finish`，必须用 `task.return` 结束。
+- root 权限：runtime 按 target Agent Profile 的 `workspace.visibleRoots` / `workspace.writableRoots` 过滤同一个 run workspace 的 roots。
+
+`task.return` 会自动生成 `summaries/<workspace-key>-result.md`，其中 `<workspace-key>` 优先使用 target Agent id；同一 run 重复调用同一 Agent 时追加 `-002`、`-003`。子 Agent 不需要知道 `childInvocationId` 或物理路径。
 
 `persist/` 是 chat workspace 级持久 root 的 run projection：
 

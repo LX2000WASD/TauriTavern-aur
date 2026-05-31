@@ -1,7 +1,13 @@
 // @ts-check
 
-import { buildAgentPromptSnapshot } from './agent-prompt-snapshot.js';
+import { buildAgentPromptSnapshotSeed } from './agent-prompt-snapshot.js';
+import { assemblePromptSnapshotForProfile, createPromptAssemblyApi } from './agent-prompt-assembly-run.js';
 import { attachHostCommitBridge } from './agent-chat-commit-bridge.js';
+import { attachHostPromptAssemblyBridge } from './agent-prompt-assembly-bridge.js';
+import { createSharedRunEventSubscribe } from './agent-run-event-subscription.js';
+import { normalizeAgentRunOptions } from './agent-run-options.js';
+import { DEFAULT_AGENT_PROFILE_ID } from '../../../scripts/tauritavern/agent/agent-system-settings.js';
+import { emitAgentProfilesChanged } from '../../../scripts/tauritavern/agent/agent-profile-events.js';
 
 const DEFAULT_EVENT_POLL_MS = 500;
 
@@ -15,10 +21,24 @@ const DEFAULT_EVENT_POLL_MS = 500;
  * @param {{ safeInvoke: (command: string, args?: any) => Promise<any> }} deps
  */
 function createAgentApi({ safeInvoke }) {
+    const promptAssembly = createPromptAssemblyApi({ safeInvoke });
+
     async function startRunWithPromptSnapshot(input) {
-        const dto = await normalizePromptSnapshotRunInput(input);
+        const dto = await normalizePromptSnapshotRunInput(input, { safeInvoke });
         const handle = await safeInvoke('start_agent_run', { dto });
-        attachHostCommitBridge({ runId: handle?.runId, safeInvoke, readWorkspaceFile, subscribe });
+        const hostSubscribe = createSharedRunEventSubscribe(handle?.runId, subscribe);
+        attachHostCommitBridge({
+            runId: handle?.runId,
+            safeInvoke,
+            readWorkspaceFile,
+            subscribe: hostSubscribe,
+        });
+        attachHostPromptAssemblyBridge({
+            runId: handle?.runId,
+            safeInvoke,
+            promptAssembly,
+            subscribe: hostSubscribe,
+        });
         return handle;
     }
 
@@ -29,10 +49,17 @@ function createAgentApi({ safeInvoke }) {
 
         const generationType = normalizeGenerationType(input.generationType);
         const agentOptions = normalizeAgentRunOptions(input.options, input.presentation);
-        const snapshot = await buildAgentPromptSnapshot({
+        const legacySnapshot = await buildAgentPromptSnapshotSeed({
             generationType,
             generateOptions: input.generateOptions,
             profileId: input.profileId,
+        });
+        const snapshot = await assemblePromptSnapshotForProfile({
+            generationType,
+            profileId: input.profileId,
+            jsonSchema: input.generateOptions?.jsonSchema ?? null,
+            promptSnapshotResult: legacySnapshot,
+            promptAssembly,
         });
 
         return startRunWithPromptSnapshot({
@@ -42,6 +69,7 @@ function createAgentApi({ safeInvoke }) {
             profileId: input.profileId,
             persistBaseStateId: input.persistBaseStateId,
             promptSnapshot: snapshot.promptSnapshot,
+            frozenRunInputSnapshot: snapshot.frozenRunInputSnapshot,
             generationIntent: mergePlainObject(snapshot.generationIntent, input.generationIntent),
             options: agentOptions,
         });
@@ -84,11 +112,13 @@ function createAgentApi({ safeInvoke }) {
         if (maxChars != null && (!Number.isInteger(maxChars) || maxChars <= 0)) {
             throw new Error('maxChars must be a positive integer');
         }
+        const invocationId = String(input?.invocationId || '').trim();
 
         return safeInvoke('read_agent_model_turn', {
             dto: {
                 runId,
                 round,
+                ...(invocationId ? { invocationId } : {}),
                 ...(maxChars == null ? {} : { maxChars }),
             },
         });
@@ -181,17 +211,30 @@ function createAgentApi({ safeInvoke }) {
         return safeInvoke('load_agent_profile', { dto: { profileId } });
     }
 
+    async function resolveSystemPrompt(input = {}) {
+        const profileId = normalizeOptionalString(input?.profileId ?? input?.profile_id ?? input);
+        return safeInvoke('resolve_agent_system_prompt', {
+            dto: {
+                ...(profileId ? { profileId } : {}),
+            },
+        });
+    }
+
     async function saveProfile(input) {
         const profile = input?.profile ?? input;
         if (!isPlainObject(profile)) {
             throw new Error('agent.profile_required: profile must be an object');
         }
-        return safeInvoke('save_agent_profile', { dto: { profile } });
+        const result = await safeInvoke('save_agent_profile', { dto: { profile } });
+        emitAgentProfilesChanged();
+        return result;
     }
 
     async function deleteProfile(input) {
         const profileId = requireProfileId(input?.profileId ?? input?.profile_id ?? input);
-        return safeInvoke('delete_agent_profile', { dto: { profileId } });
+        const result = await safeInvoke('delete_agent_profile', { dto: { profileId } });
+        emitAgentProfilesChanged();
+        return result;
     }
 
     return {
@@ -206,12 +249,14 @@ function createAgentApi({ safeInvoke }) {
         profiles: {
             list: listProfiles,
             load: loadProfile,
+            resolveSystemPrompt,
             save: saveProfile,
             delete: deleteProfile,
         },
         tools: {
             list: listToolSpecs,
         },
+        promptAssembly,
         approveToolCall() {
             throw new Error('approveToolCall is not implemented in Agent Phase 2B');
         },
@@ -231,39 +276,7 @@ function normalizeGenerationType(value) {
     return String(value || 'normal').trim() || 'normal';
 }
 
-function normalizeAgentRunOptions(value, presentationOverride = undefined) {
-    if (value != null && !isPlainObject(value)) {
-        throw new Error('agent.options_invalid: options must be an object');
-    }
-
-    const options = value || {};
-    if (options.stream === true) {
-        throw new Error('agent.phase2b_stream_unsupported: Agent Phase 2B only supports non-streaming model calls');
-    }
-    if (Object.prototype.hasOwnProperty.call(options, 'autoCommit')) {
-        throw new Error('agent.auto_commit_removed: Agent chat commits are driven by workspace.commit');
-    }
-    const presentation = normalizeAgentRunPresentation(presentationOverride ?? options.presentation);
-
-    return {
-        ...options,
-        stream: false,
-        ...(presentation ? { presentation } : {}),
-    };
-}
-
-function normalizeAgentRunPresentation(value) {
-    if (value == null || value === '') {
-        return undefined;
-    }
-    const presentation = String(value).trim();
-    if (presentation !== 'foreground' && presentation !== 'background') {
-        throw new Error('agent.presentation_invalid: presentation must be foreground or background');
-    }
-    return presentation;
-}
-
-async function normalizePromptSnapshotRunInput(input) {
+async function normalizePromptSnapshotRunInput(input, { safeInvoke }) {
     if (!input || typeof input !== 'object') {
         throw new Error('Agent startRunWithPromptSnapshot input is required');
     }
@@ -278,13 +291,106 @@ async function normalizePromptSnapshotRunInput(input) {
         throw new Error('stableChatId is required');
     }
 
+    const skillScopeRefs = await resolveSkillScopeRefsForRun(input, safeInvoke);
+
     return {
         ...input,
         chatRef,
         stableChatId,
+        skillScopeRefs,
         persistBaseStateId: normalizeOptionalString(input.persistBaseStateId),
         options: normalizeAgentRunOptions(input.options, input.presentation),
     };
+}
+
+async function resolveSkillScopeRefsForRun(input, safeInvoke) {
+    const refs = normalizeSkillScopeRefs(input.skillScopeRefs ?? input.skill_scope_refs);
+    if (refs.preset) {
+        return refs;
+    }
+
+    const profile = await loadRunProfile(input.profileId ?? input.profile_id, safeInvoke);
+    if (profile?.preset?.mode !== 'currentPromptSnapshot') {
+        return refs;
+    }
+
+    return {
+        ...refs,
+        preset: resolveCurrentPresetRef(),
+    };
+}
+
+async function loadRunProfile(profileId, safeInvoke) {
+    const resolvedProfileId = normalizeOptionalString(profileId) || DEFAULT_AGENT_PROFILE_ID;
+    const result = await safeInvoke('load_agent_profile', {
+        dto: {
+            profileId: resolvedProfileId,
+        },
+    });
+    const profile = result?.profile;
+    if (!profile) {
+        throw new Error(`agent.profile_not_found: Agent Profile '${resolvedProfileId}' was not found`);
+    }
+    return profile;
+}
+
+function normalizeSkillScopeRefs(value) {
+    if (value == null) {
+        return {};
+    }
+    if (!isPlainObject(value)) {
+        throw new Error('agent.skill_scope_refs_invalid: skillScopeRefs must be an object');
+    }
+
+    const refs = {};
+    const preset = normalizeOptionalPresetRef(value.preset);
+    if (preset) {
+        refs.preset = preset;
+    }
+    const characterId = normalizeOptionalString(value.characterId ?? value.character_id);
+    if (characterId) {
+        refs.characterId = characterId;
+    }
+    return refs;
+}
+
+function normalizeOptionalPresetRef(value) {
+    if (value == null) {
+        return undefined;
+    }
+    if (!isPlainObject(value)) {
+        throw new Error('agent.skill_scope_refs_preset_invalid: skillScopeRefs.preset must be an object');
+    }
+    const apiId = normalizeOptionalString(value.apiId ?? value.api_id);
+    const name = normalizeOptionalString(value.name);
+    if (!apiId || !name) {
+        throw new Error('agent.skill_scope_refs_preset_invalid: skillScopeRefs.preset requires apiId and name');
+    }
+    return { apiId, name };
+}
+
+function resolveCurrentPresetRef() {
+    const context = window.SillyTavern?.getContext?.();
+    if (!context || typeof context !== 'object') {
+        throw new Error('agent.current_preset_context_unavailable: SillyTavern context is required to resolve the current preset');
+    }
+    const presetManager = context.getPresetManager?.();
+    if (!presetManager) {
+        throw new Error('agent.current_preset_manager_unavailable: current preset manager is unavailable');
+    }
+
+    const selectedPreset = String(presetManager.getSelectedPreset?.() ?? '').trim();
+    if (selectedPreset === 'gui') {
+        throw new Error('agent.current_preset_unsaved: CurrentPromptSnapshot Agent runs require a saved preset to resolve preset-scoped Skills');
+    }
+
+    const apiId = normalizeOptionalString(presetManager.apiId);
+    const name = normalizeOptionalString(presetManager.getSelectedPresetName?.());
+    if (!apiId || !name) {
+        throw new Error('agent.current_preset_ref_invalid: current preset did not resolve apiId and name');
+    }
+
+    return { apiId, name };
 }
 
 async function resolveStableChatId(chatRef) {

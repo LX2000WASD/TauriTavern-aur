@@ -6,25 +6,29 @@ use tokio::fs;
 use uuid::Uuid;
 
 use super::FileAgentRepository;
+use crate::domain::errors::DomainError;
 use crate::domain::models::agent::plan::{AgentPlanMode, AgentPlanPolicy};
 use crate::domain::models::agent::profile::{
-    AGENT_PROFILE_KIND, AGENT_PROFILE_SCHEMA_VERSION, AgentContextPolicy, AgentModelBinding,
-    AgentModelBindingMode, AgentPresetBinding, AgentPresetBindingMode, AgentProfileId,
-    AgentProfileInstructions, AgentProfileSourceTrace, AgentRunPolicy, AgentSkillPolicy,
-    AgentToolPolicy, AgentWorkspacePolicy, ResolvedAgentOutputPolicy, ResolvedAgentProfile,
+    AGENT_PROFILE_KIND, AGENT_PROFILE_SCHEMA_VERSION, AgentContextPolicy, AgentDelegationPolicy,
+    AgentModelBinding, AgentModelBindingMode, AgentPresetBinding, AgentPresetBindingMode,
+    AgentProfileId, AgentProfileInstructions, AgentProfileSourceTrace, AgentRunPolicy,
+    AgentSkillPolicy, AgentToolPolicy, AgentWorkspacePolicy, ResolvedAgentOutputPolicy,
+    ResolvedAgentProfile,
 };
 use crate::domain::models::agent::{
-    AgentChatRef, AgentRun, AgentRunEventLevel, AgentRunPresentation, AgentRunStatus, ArtifactSpec,
-    ArtifactTarget, CommitPolicy, WorkspaceInputManifest, WorkspaceManifest, WorkspacePath,
-    WorkspaceRootCommit, WorkspaceRootLifecycle, WorkspaceRootMount, WorkspaceRootScope,
-    WorkspaceRootSpec,
+    AgentChatRef, AgentInvocation, AgentInvocationExitPolicy, AgentInvocationKind,
+    AgentInvocationStatus, AgentRun, AgentRunEventLevel, AgentRunPresentation, AgentRunStatus,
+    ArtifactSpec, ArtifactTarget, CommitPolicy, WorkspaceInputManifest, WorkspaceManifest,
+    WorkspacePath, WorkspaceRootCommit, WorkspaceRootLifecycle, WorkspaceRootMount,
+    WorkspaceRootScope, WorkspaceRootSpec,
 };
+use crate::domain::repositories::agent_invocation_repository::AgentInvocationRepository;
 use crate::domain::repositories::agent_run_repository::{
     AgentRunEventReadQuery, AgentRunRepository,
 };
 use crate::domain::repositories::agent_workspace_lifecycle_repository::AgentWorkspaceLifecycleRepository;
 use crate::domain::repositories::checkpoint_repository::CheckpointRepository;
-use crate::domain::repositories::workspace_repository::WorkspaceRepository;
+use crate::domain::repositories::workspace_repository::{WorkspaceRepository, WorkspaceWriteGuard};
 fn temp_root() -> PathBuf {
     std::env::temp_dir().join(format!("tauritavern-agent-repo-{}", Uuid::new_v4()))
 }
@@ -44,7 +48,9 @@ fn sample_run_with_id(id: &str) -> AgentRun {
         },
         generation_type: "normal".to_string(),
         profile_id: None,
+        skill_scope_refs: Default::default(),
         persist_base_state_id: None,
+        input_message_count: None,
         presentation: AgentRunPresentation::Background,
         status: AgentRunStatus::Created,
         created_at: Utc::now(),
@@ -114,12 +120,16 @@ fn sample_resolved_profile(manifest: &WorkspaceManifest) -> ResolvedAgentProfile
         },
         model: AgentModelBinding {
             mode: AgentModelBindingMode::CurrentPromptSnapshot,
+            connection_ref: None,
+            model_id: None,
         },
         run: AgentRunPolicy {
             presentation: AgentRunPresentation::Background,
+            direct_runnable: true,
             model_retry: Default::default(),
         },
         context: AgentContextPolicy::default(),
+        delegation: AgentDelegationPolicy::default(),
         instructions: AgentProfileInstructions {
             agent_system_prompt: None,
         },
@@ -221,6 +231,233 @@ async fn repository_round_trips_run_workspace_event_and_checkpoint() {
         .await
         .expect("checkpoint");
     assert_eq!(checkpoint.files[0].bytes, 5);
+
+    fs::remove_dir_all(root).await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn guarded_workspace_writes_are_atomic_per_path() {
+    let root = temp_root();
+    let repository = FileAgentRepository::new(root.clone());
+    let run = sample_run_with_id("run_guarded_workspace_write");
+    let manifest = sample_manifest(&run);
+    let profile = sample_resolved_profile(&manifest);
+
+    repository.create_run(&run).await.expect("create run");
+    repository
+        .initialize_run(
+            &run,
+            &manifest,
+            &serde_json::json!({"messages": []}),
+            &profile,
+        )
+        .await
+        .expect("initialize workspace");
+
+    let path = WorkspacePath::parse("output/main.md").expect("workspace path");
+    let seeded = repository
+        .write_text(&run.id, &path, "first")
+        .await
+        .expect("seed text");
+    let guard = WorkspaceWriteGuard::MustMatchSha256(seeded.sha256);
+
+    let (left, right) = tokio::join!(
+        repository.write_text_guarded(&run.id, &path, "left", guard.clone()),
+        repository.write_text_guarded(&run.id, &path, "right", guard),
+    );
+
+    let successes = [&left, &right]
+        .iter()
+        .filter(|result| result.is_ok())
+        .count();
+    let conflicts = [&left, &right]
+        .iter()
+        .filter(|result| matches!(result, Err(DomainError::WorkspaceWriteConflict { .. })))
+        .count();
+    assert_eq!(successes, 1);
+    assert_eq!(conflicts, 1);
+
+    let final_text = repository
+        .read_text(&run.id, &path)
+        .await
+        .expect("read final text")
+        .text;
+    assert!(final_text == "left" || final_text == "right");
+
+    fs::remove_dir_all(root).await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn append_text_is_atomic_per_path_and_creates_missing_files() {
+    let root = temp_root();
+    let repository = FileAgentRepository::new(root.clone());
+    let run = sample_run_with_id("run_append_workspace_write");
+    let manifest = sample_manifest(&run);
+    let profile = sample_resolved_profile(&manifest);
+
+    repository.create_run(&run).await.expect("create run");
+    repository
+        .initialize_run(
+            &run,
+            &manifest,
+            &serde_json::json!({"messages": []}),
+            &profile,
+        )
+        .await
+        .expect("initialize workspace");
+
+    let path = WorkspacePath::parse("output/main.md").expect("workspace path");
+    let created = repository
+        .append_text(&run.id, &path, "first")
+        .await
+        .expect("append missing file");
+    assert_eq!(created.previous_sha256, None);
+    assert_eq!(created.file.text, "first");
+
+    let (left, right) = tokio::join!(
+        repository.append_text(&run.id, &path, " left"),
+        repository.append_text(&run.id, &path, " right"),
+    );
+    assert!(left.expect("append left").previous_sha256.is_some());
+    assert!(right.expect("append right").previous_sha256.is_some());
+
+    let final_text = repository
+        .read_text(&run.id, &path)
+        .await
+        .expect("read final text")
+        .text;
+    assert!(
+        final_text == "first left right" || final_text == "first right left",
+        "unexpected final text: {final_text}"
+    );
+
+    fs::remove_dir_all(root).await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn repository_round_trips_invocations() {
+    let root = temp_root();
+    let repository = FileAgentRepository::new(root.clone());
+    let run = sample_run_with_id("run_invocation");
+    repository.create_run(&run).await.expect("create run");
+
+    assert!(
+        repository
+            .try_load_invocation(&run.id, "inv_root")
+            .await
+            .expect("try load missing invocation")
+            .is_none()
+    );
+    assert!(matches!(
+        repository.load_invocation(&run.id, "inv_root").await,
+        Err(DomainError::NotFound(_))
+    ));
+
+    let now = Utc::now();
+    let invocation = AgentInvocation {
+        id: "inv_root".to_string(),
+        run_id: run.id.clone(),
+        parent_invocation_id: None,
+        profile_id: "default-writer".to_string(),
+        kind: AgentInvocationKind::Root,
+        status: AgentInvocationStatus::Running,
+        exit_policy: AgentInvocationExitPolicy::RunFinishAllowed,
+        created_at: now,
+        updated_at: now,
+    };
+    repository
+        .save_invocation(&invocation)
+        .await
+        .expect("save invocation");
+    let loaded = repository
+        .load_invocation(&run.id, "inv_root")
+        .await
+        .expect("load invocation");
+    assert_eq!(loaded.profile_id, "default-writer");
+    let loaded_optional = repository
+        .try_load_invocation(&run.id, "inv_root")
+        .await
+        .expect("try load invocation")
+        .expect("invocation exists");
+    assert_eq!(loaded_optional.profile_id, "default-writer");
+    assert_eq!(repository.list_invocations(&run.id).await.unwrap().len(), 1);
+
+    fs::remove_dir_all(root).await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn read_text_on_directory_returns_typed_workspace_error() {
+    // Issue #54: workspace_read_file used to bubble up the raw EISDIR
+    // ("Is a directory") OS error as `agent.internal_error` (retryable=false)
+    // and tear down the whole run. We now translate it into a structured
+    // domain error so the tool layer can surface it as a recoverable
+    // `workspace.path_is_directory` business error.
+    let root = temp_root();
+    let repository = FileAgentRepository::new(root.clone());
+    let run = sample_run_with_id("run_dir_read");
+    let manifest = sample_manifest(&run);
+    let profile = sample_resolved_profile(&manifest);
+
+    repository.create_run(&run).await.expect("create run");
+    repository
+        .initialize_run(
+            &run,
+            &manifest,
+            &serde_json::json!({"messages": []}),
+            &profile,
+        )
+        .await
+        .expect("initialize workspace");
+
+    let persist_path = WorkspacePath::parse("persist").expect("persist root path");
+    let error = repository
+        .read_text(&run.id, &persist_path)
+        .await
+        .expect_err("reading a directory must fail");
+
+    match error {
+        DomainError::WorkspacePathIsDirectory { path } => {
+            assert_eq!(path, "persist");
+        }
+        other => panic!("expected DomainError::WorkspacePathIsDirectory, got {other:?}"),
+    }
+
+    fs::remove_dir_all(root).await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn write_text_on_directory_returns_typed_workspace_error() {
+    // Same guard for write_text so workspace_write_file cannot wipe out a
+    // directory through the temp-file swap path.
+    let root = temp_root();
+    let repository = FileAgentRepository::new(root.clone());
+    let run = sample_run_with_id("run_dir_write");
+    let manifest = sample_manifest(&run);
+    let profile = sample_resolved_profile(&manifest);
+
+    repository.create_run(&run).await.expect("create run");
+    repository
+        .initialize_run(
+            &run,
+            &manifest,
+            &serde_json::json!({"messages": []}),
+            &profile,
+        )
+        .await
+        .expect("initialize workspace");
+
+    let output_root = WorkspacePath::parse("output").expect("output root path");
+    let error = repository
+        .write_text(&run.id, &output_root, "should not land")
+        .await
+        .expect_err("writing to a directory must fail");
+
+    match error {
+        DomainError::WorkspacePathIsDirectory { path } => {
+            assert_eq!(path, "output");
+        }
+        other => panic!("expected DomainError::WorkspacePathIsDirectory, got {other:?}"),
+    }
 
     fs::remove_dir_all(root).await.expect("cleanup");
 }
@@ -350,13 +587,6 @@ async fn persistent_workspace_projects_run_changes_only_after_commit() {
     .await
     .expect("write platform metadata");
 
-    let changes = repository
-        .prepare_persistent_changes(&run.id)
-        .await
-        .expect("prepare persist changes");
-    assert_eq!(changes.changes.len(), 1);
-    assert_eq!(changes.changes[0].path, "persist/MEMORY.md");
-
     let pre_commit_run = sample_run_with_id("run_persist_before_commit");
     repository
         .create_run(&pre_commit_run)
@@ -379,10 +609,12 @@ async fn persistent_workspace_projects_run_changes_only_after_commit() {
         "uncommitted persist projection must not leak into another run"
     );
 
-    repository
+    let changes = repository
         .commit_persistent_changes(&run.id)
         .await
         .expect("commit persist changes");
+    assert_eq!(changes.changes.len(), 1);
+    assert_eq!(changes.changes[0].path, "persist/MEMORY.md");
     assert!(
         !root
             .join("chats")

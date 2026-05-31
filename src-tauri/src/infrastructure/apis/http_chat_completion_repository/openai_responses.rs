@@ -20,8 +20,13 @@ use crate::domain::repositories::chat_completion_repository::{
 
 use super::HttpChatCompletionRepository;
 use super::normalizers;
+use super::response_body::{log_upstream_body_parse_failure, read_upstream_json_body};
 
 type ResponsesWsStream = tokio_tungstenite::WebSocketStream<reqwest::Upgraded>;
+
+const OPERATION_GENERATE_WS: &str = "generate_ws";
+const OPERATION_GENERATE_STREAM_WS: &str = "generate_stream_ws";
+const OPERATION_GENERATE_PERSISTENT_WS: &str = "generate_persistent_ws";
 
 #[derive(Default)]
 pub(super) struct ResponsesWsSessionPool {
@@ -449,6 +454,7 @@ async fn generate_http(
 
     let request = HttpChatCompletionRepository::apply_openai_auth(request, config);
     let request = HttpChatCompletionRepository::apply_extra_headers(request, &config.extra_headers);
+    let request = HttpChatCompletionRepository::apply_additional_headers(request, config);
 
     let response = request.send().await.map_err(|error| {
         HttpChatCompletionRepository::map_transport_error("Generation request failed", error)
@@ -463,9 +469,7 @@ async fn generate_http(
         .await);
     }
 
-    let body = response.json::<Value>().await.map_err(|error| {
-        DomainError::InternalError(format!("Failed to parse generation JSON: {error}"))
-    })?;
+    let body = read_upstream_json_body(provider_name, "generate", response).await?;
 
     Ok(normalizers::normalize_openai_responses_response(body))
 }
@@ -533,6 +537,7 @@ async fn generate_stream_http(
 
     let request = HttpChatCompletionRepository::apply_openai_auth(request, config);
     let request = HttpChatCompletionRepository::apply_extra_headers(request, &config.extra_headers);
+    let request = HttpChatCompletionRepository::apply_additional_headers(request, config);
 
     let response = request.send().await.map_err(|error| {
         HttpChatCompletionRepository::map_transport_error("Generation request failed", error)
@@ -628,12 +633,17 @@ impl ResponsesWsSession {
 
             match message {
                 Message::Text(text) => {
-                    if let Some(response) = response_from_ws_payload(text.as_str().as_bytes())? {
+                    if let Some(response) = response_from_ws_payload(
+                        text.as_str().as_bytes(),
+                        OPERATION_GENERATE_PERSISTENT_WS,
+                    )? {
                         return Ok(response);
                     }
                 }
                 Message::Binary(bytes) => {
-                    if let Some(response) = response_from_ws_payload(bytes.as_ref())? {
+                    if let Some(response) =
+                        response_from_ws_payload(bytes.as_ref(), OPERATION_GENERATE_PERSISTENT_WS)?
+                    {
                         return Ok(response);
                     }
                 }
@@ -686,12 +696,16 @@ async fn generate_ws(
 
         match message {
             Message::Text(text) => {
-                if let Some(response) = response_from_ws_payload(text.as_str().as_bytes())? {
+                if let Some(response) =
+                    response_from_ws_payload(text.as_str().as_bytes(), OPERATION_GENERATE_WS)?
+                {
                     return Ok(normalizers::normalize_openai_responses_response(response));
                 }
             }
             Message::Binary(bytes) => {
-                if let Some(response) = response_from_ws_payload(bytes.as_ref())? {
+                if let Some(response) =
+                    response_from_ws_payload(bytes.as_ref(), OPERATION_GENERATE_WS)?
+                {
                     return Ok(normalizers::normalize_openai_responses_response(response));
                 }
             }
@@ -823,9 +837,11 @@ fn forward_ws_stream_event(
     sender: &ChatCompletionStreamSender,
     payload: &[u8],
 ) -> Result<(), ResponsesWsStreamError> {
-    let event = parse_ws_event(payload).map_err(|error| ResponsesWsStreamError {
-        error,
-        emitted: state.has_emitted(),
+    let event = parse_ws_event(payload, OPERATION_GENERATE_STREAM_WS).map_err(|error| {
+        ResponsesWsStreamError {
+            error,
+            emitted: state.has_emitted(),
+        }
     })?;
     let event_type = event
         .get("type")
@@ -889,6 +905,7 @@ fn build_ws_upgrade_request(
     let request = client.get(url);
     let request = HttpChatCompletionRepository::apply_openai_auth(request, config);
     let request = HttpChatCompletionRepository::apply_extra_headers(request, &config.extra_headers);
+    let request = HttpChatCompletionRepository::apply_additional_headers(request, config);
     let mut request = request.build().map_err(|error| {
         DomainError::InvalidData(format!(
             "Invalid OpenAI Responses WebSocket upgrade request: {error}"
@@ -948,6 +965,7 @@ fn ws_connection_key(
     let mut headers = config
         .extra_headers
         .iter()
+        .chain(config.additional_headers.iter())
         .map(|(key, value)| format!("{}={}", key.trim().to_ascii_lowercase(), value.trim()))
         .collect::<Vec<_>>();
     headers.sort_unstable();
@@ -1067,8 +1085,8 @@ fn provider_session_id(payload: &Value) -> Result<Option<String>, DomainError> {
     Ok(Some(session_id.to_string()))
 }
 
-fn response_from_ws_payload(payload: &[u8]) -> Result<Option<Value>, DomainError> {
-    let event = parse_ws_event(payload)?;
+fn response_from_ws_payload(payload: &[u8], operation: &str) -> Result<Option<Value>, DomainError> {
+    let event = parse_ws_event(payload, operation)?;
     let event_type = event
         .get("type")
         .and_then(Value::as_str)
@@ -1088,10 +1106,18 @@ fn response_from_ws_payload(payload: &[u8]) -> Result<Option<Value>, DomainError
     }
 }
 
-fn parse_ws_event(payload: &[u8]) -> Result<Value, DomainError> {
+fn parse_ws_event(payload: &[u8], operation: &str) -> Result<Value, DomainError> {
     serde_json::from_slice(payload).map_err(|error| {
-        DomainError::InternalError(format!(
-            "OpenAI Responses WebSocket event is not valid JSON: {error}"
+        log_upstream_body_parse_failure(
+            "OpenAI Responses",
+            operation,
+            StatusCode::SWITCHING_PROTOCOLS,
+            "application/json",
+            payload,
+            &error,
+        );
+        DomainError::transient(format!(
+            "model.upstream_invalid_response: OpenAI Responses WebSocket event is not valid JSON ({operation}): {error}"
         ))
     })
 }
@@ -1186,7 +1212,10 @@ mod tests {
             api_key: "secret".to_string(),
             authorization_header: Some("Bearer override".to_string()),
             extra_headers: HashMap::new(),
+            additional_headers: HashMap::new(),
             anthropic_beta_header_mode: AnthropicBetaHeaderMode::None,
+            aws_bedrock_custom_response_path: None,
+            aws_bedrock_custom_stream_path: None,
         };
 
         let client = Client::new();
@@ -1215,7 +1244,10 @@ mod tests {
             api_key: "secret".to_string(),
             authorization_header: None,
             extra_headers: HashMap::new(),
+            additional_headers: HashMap::new(),
             anthropic_beta_header_mode: AnthropicBetaHeaderMode::None,
+            aws_bedrock_custom_response_path: None,
+            aws_bedrock_custom_stream_path: None,
         };
 
         let first = ws_connection_key(&config, "/responses", 1).unwrap();
@@ -1241,5 +1273,17 @@ mod tests {
         assert!(!error.emitted);
         assert_eq!(error.error.to_string(), "Internal error: unsupported ws");
         assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn ws_invalid_json_event_is_transient_and_preserves_operation() {
+        let error = parse_ws_event(b"not-json", OPERATION_GENERATE_WS)
+            .expect_err("invalid websocket event should fail");
+
+        assert!(matches!(error, DomainError::Transient(_)));
+        assert_eq!(
+            error.to_string(),
+            "model.upstream_invalid_response: OpenAI Responses WebSocket event is not valid JSON (generate_ws): expected ident at line 1 column 2"
+        );
     }
 }

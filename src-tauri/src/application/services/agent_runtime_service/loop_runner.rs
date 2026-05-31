@@ -1,5 +1,8 @@
-use serde_json::json;
+use std::collections::HashSet;
 
+use serde_json::{Value, json};
+
+use super::commit_ledger::RunCommitLedger;
 use super::model_turn::{
     append_tool_turn_to_request, assistant_message_for_next_turn, extract_response_text,
 };
@@ -7,31 +10,49 @@ use super::model_turn_display::model_turn_event_summary;
 use super::prompt_snapshot::request_summary;
 use super::{AgentCancelReceiver, AgentRuntimeService};
 use crate::application::errors::ApplicationError;
-use crate::application::services::agent_tools::{AgentToolEffect, AgentToolSession};
+use crate::application::services::agent_tools::{AGENT_AWAIT, AgentToolEffect, AgentToolSession};
 use crate::domain::models::agent::profile::ResolvedAgentProfile;
+
 use crate::domain::models::agent::{
-    AgentModelRequest, AgentRunEventLevel, AgentRunStatus, AgentToolResult, WorkspacePath,
+    AgentInvocationExitPolicy, AgentModelContentPart, AgentModelMessage, AgentModelRequest,
+    AgentModelResponse, AgentModelRole, AgentRunEventLevel, AgentRunStatus, AgentToolResult,
+    WorkspacePath,
 };
+use crate::domain::models::skill::SkillIndexEntry;
+use crate::domain::text_metrics::TextMetrics;
 
 impl AgentRuntimeService {
     pub(super) async fn run_tool_loop(
         &self,
         run_id: &str,
+        invocation_id: &str,
+        exit_policy: AgentInvocationExitPolicy,
         mut request: AgentModelRequest,
         profile: &ResolvedAgentProfile,
+        effective_skills: &[SkillIndexEntry],
+        commit_ledger: &mut RunCommitLedger,
         cancel: &mut AgentCancelReceiver,
     ) -> Result<Option<usize>, ApplicationError> {
-        let mut tool_session = AgentToolSession::default();
+        let mut tool_session = AgentToolSession::new(effective_skills.to_vec());
+        let mut seen_child_result_task_ids = HashSet::new();
         let mut commit_count = 0_usize;
+        // Counts soft drift recovery nudges for model-facing text and
+        // journal events. It is intentionally not a separate budget: the
+        // existing maxRounds loop remains the only retry boundary.
+        let mut drift_recovery_attempts: usize = 0;
         for round in 1..=profile.tools.max_rounds {
-            self.transition_status(run_id, AgentRunStatus::CallingModel)
-                .await?;
+            let updates_run_status = exit_policy == AgentInvocationExitPolicy::RunFinishAllowed;
+            if updates_run_status {
+                self.transition_status(run_id, AgentRunStatus::CallingModel)
+                    .await?;
+            }
             self.event(
                 run_id,
                 AgentRunEventLevel::Info,
                 "model_request_created",
                 json!({
                     "round": round,
+                    "invocationId": invocation_id,
                     "request": request_summary(&request),
                 }),
             )
@@ -40,6 +61,7 @@ impl AgentRuntimeService {
             let exchange = self
                 .generate_model_with_retry(
                     run_id,
+                    invocation_id,
                     round,
                     &request,
                     &profile.run.model_retry,
@@ -48,7 +70,9 @@ impl AgentRuntimeService {
                 .await?;
             self.ensure_not_cancelled(cancel)?;
             let response = exchange.response;
-            let model_response_path = self.store_model_response(run_id, round, &response).await?;
+            let model_response_path = self
+                .store_model_response(run_id, invocation_id, round, &response)
+                .await?;
             request.provider_state = exchange.provider_state;
             self.event(
                 run_id,
@@ -56,6 +80,7 @@ impl AgentRuntimeService {
                 "provider_state_updated",
                 json!({
                     "round": round,
+                    "invocationId": invocation_id,
                     "providerState": provider_state_summary(&request.provider_state),
                 }),
             )
@@ -68,24 +93,77 @@ impl AgentRuntimeService {
                     .as_object_mut()
                     .expect("model turn event summary must be a JSON object");
                 object.insert("round".to_string(), json!(round));
+                object.insert("invocationId".to_string(), json!(invocation_id));
                 object.insert(
                     "modelResponsePath".to_string(),
                     json!(model_response_path.as_str()),
                 );
                 object.insert("toolCallCount".to_string(), json!(tool_calls.len()));
-                object.insert(
-                    "textBytes".to_string(),
-                    json!(extract_response_text(&response).as_bytes().len()),
-                );
+                let text_metrics = TextMetrics::from_text(extract_response_text(&response));
+                object.insert("textChars".to_string(), json!(text_metrics.chars));
+                object.insert("textWords".to_string(), json!(text_metrics.words));
                 payload
             })
             .await?;
 
             if tool_calls.is_empty() {
-                return Err(ApplicationError::ValidationError(
-                    "model.tool_call_required: model must use Agent tools and finish through workspace_finish"
-                        .to_string(),
-                ));
+                // Issue #64: instead of failing the run immediately, let the
+                // model self-correct while normal tool-loop rounds remain.
+                // Direct output is usually a contract slip, not a host
+                // failure. We push the drifted assistant turn into history
+                // (so the model owns what it just said) and follow it with a
+                // synthetic `user` reminder. The existing maxRounds/cancel
+                // contract is the boundary; there is no extra direct-output
+                // attempt cap.
+                let direct_output_path = self
+                    .capture_direct_output(
+                        run_id,
+                        updates_run_status,
+                        round,
+                        model_response_path.as_str(),
+                        &response,
+                        profile,
+                    )
+                    .await?;
+                let can_recover = round < profile.tools.max_rounds;
+                if can_recover {
+                    drift_recovery_attempts += 1;
+                    let committed_count = commit_ledger.len();
+                    let nudge_text = build_drift_recovery_nudge(
+                        committed_count,
+                        drift_recovery_attempts,
+                        direct_output_path.as_ref(),
+                        exit_policy,
+                    );
+                    request.messages.push(response.message.clone());
+                    request.messages.push(AgentModelMessage {
+                        role: AgentModelRole::User,
+                        parts: vec![AgentModelContentPart::Text { text: nudge_text }],
+                        provider_metadata: Value::Null,
+                    });
+                    self.event(
+                        run_id,
+                        AgentRunEventLevel::Warn,
+                        "drift_recovery_attempted",
+                        json!({
+                            "attempt": drift_recovery_attempts,
+                            "maxAttempts": drift_recovery_attempt_limit(profile.tools.max_rounds),
+                            "maxRounds": profile.tools.max_rounds,
+                            "limitReason": "max_rounds",
+                            "round": round,
+                            "invocationId": invocation_id,
+                            "committedCount": committed_count,
+                            "reasonCode": "model.tool_call_required",
+                        }),
+                    )
+                    .await?;
+                    self.ensure_not_cancelled(cancel)?;
+                    continue;
+                }
+                return Err(ApplicationError::ValidationError(format!(
+                    "model.tool_call_required: model must use Agent tools and finish through {}",
+                    completion_tool_name(exit_policy)
+                )));
             }
 
             let assistant_message = assistant_message_for_next_turn(&response)?;
@@ -94,31 +172,40 @@ impl AgentRuntimeService {
 
             for call in tool_calls {
                 if finished {
-                    return Err(ApplicationError::ValidationError(
-                        "agent.tool_after_finish: model requested additional tools after workspace.finish".to_string(),
-                    ));
+                    return Err(ApplicationError::ValidationError(format!(
+                        "agent.tool_after_finish: model requested additional tools after {}",
+                        completion_tool_name(exit_policy)
+                    )));
                 }
 
                 let outcome = self
                     .dispatch_tool_call(
                         run_id,
+                        invocation_id,
+                        exit_policy,
                         round,
                         &call,
                         &mut tool_session,
                         profile,
                         commit_count,
+                        commit_ledger,
                         cancel,
                     )
                     .await?;
                 match &outcome.effect {
-                    AgentToolEffect::WorkspaceFileWritten { file } => {
+                    AgentToolEffect::WorkspaceFileWritten { file, mode } => {
+                        let metrics = TextMetrics::from_text(&file.text);
                         self.checkpoint_workspace_file(
                             run_id,
+                            updates_run_status,
                             "tool_workspace_write",
                             "workspace_file_written",
                             json!({
+                                "invocationId": invocation_id,
                                 "path": file.path.as_str(),
-                                "bytes": file.bytes,
+                                "mode": mode,
+                                "chars": metrics.chars,
+                                "words": metrics.words,
                                 "sha256": file.sha256.as_str(),
                             }),
                             file.path.clone(),
@@ -130,15 +217,21 @@ impl AgentRuntimeService {
                         replacements,
                         old_sha256,
                     } => {
-                        self.transition_status(run_id, AgentRunStatus::ApplyingWorkspacePatch)
-                            .await?;
+                        if updates_run_status {
+                            self.transition_status(run_id, AgentRunStatus::ApplyingWorkspacePatch)
+                                .await?;
+                        }
+                        let metrics = TextMetrics::from_text(&file.text);
                         self.checkpoint_workspace_file(
                             run_id,
+                            updates_run_status,
                             "tool_workspace_patch",
                             "workspace_patch_applied",
                             json!({
+                                "invocationId": invocation_id,
                                 "path": file.path.as_str(),
-                                "bytes": file.bytes,
+                                "chars": metrics.chars,
+                                "words": metrics.words,
                                 "oldSha256": old_sha256,
                                 "sha256": file.sha256.as_str(),
                                 "replacements": replacements,
@@ -159,6 +252,7 @@ impl AgentRuntimeService {
                             AgentRunEventLevel::Info,
                             "chat_commit_recorded",
                             json!({
+                                "invocationId": invocation_id,
                                 "commitCount": commit_count,
                                 "path": path.as_str(),
                                 "mode": mode,
@@ -168,6 +262,27 @@ impl AgentRuntimeService {
                         .await?;
                     }
                     AgentToolEffect::Finish => {
+                        finished = true;
+                    }
+                    AgentToolEffect::TaskReturned {
+                        status,
+                        result_ref,
+                        summary,
+                    } => {
+                        let metrics = TextMetrics::from_text(summary);
+                        self.event(
+                            run_id,
+                            AgentRunEventLevel::Info,
+                            "task_return_recorded",
+                            json!({
+                                "invocationId": invocation_id,
+                                "status": status,
+                                "resultRef": result_ref.as_str(),
+                                "summaryChars": metrics.chars,
+                                "summaryWords": metrics.words,
+                            }),
+                        )
+                        .await?;
                         finished = true;
                     }
                     AgentToolEffect::None => {}
@@ -182,81 +297,204 @@ impl AgentRuntimeService {
                     run_id,
                     AgentRunEventLevel::Info,
                     "agent_loop_finished",
-                    json!({ "commitCount": commit_count, "round": round }),
+                    json!({
+                        "commitCount": commit_count,
+                        "round": round,
+                        "invocationId": invocation_id,
+                    }),
                 )
                 .await?;
                 return Ok(Some(commit_count));
             }
 
-            let tool_results = self
-                .hydrate_recent_tool_results_for_model(run_id, round, &tool_results)
-                .await?;
+            remember_seen_child_results_from_await(&tool_results, &mut seen_child_result_task_ids);
             append_tool_turn_to_request(&mut request, assistant_message, &tool_results)?;
+            if exit_policy == AgentInvocationExitPolicy::RunFinishAllowed {
+                if let Some(message) = self
+                    .completed_child_results_message(
+                        run_id,
+                        invocation_id,
+                        &mut seen_child_result_task_ids,
+                        profile,
+                        commit_count,
+                    )
+                    .await?
+                {
+                    request.messages.push(AgentModelMessage {
+                        role: AgentModelRole::User,
+                        parts: vec![AgentModelContentPart::Text { text: message }],
+                        provider_metadata: Value::Null,
+                    });
+                }
+            }
             self.ensure_not_cancelled(cancel)?;
         }
 
         Ok(None)
     }
 
-    async fn hydrate_recent_tool_results_for_model(
+    async fn capture_direct_output(
         &self,
         run_id: &str,
+        update_run_status: bool,
         round: usize,
-        tool_results: &[AgentToolResult],
-    ) -> Result<Vec<AgentToolResult>, ApplicationError> {
-        if round > 5 {
-            return Ok(tool_results.to_vec());
+        model_response_path: &str,
+        response: &AgentModelResponse,
+        profile: &ResolvedAgentProfile,
+    ) -> Result<Option<WorkspacePath>, ApplicationError> {
+        let text = extract_response_text(response);
+        if text.trim().is_empty() {
+            return Ok(None);
         }
 
-        let mut hydrated = Vec::with_capacity(tool_results.len());
-        for result in tool_results {
-            let mut result = result.clone();
-            if result.is_error
-                || !(result.name == "workspace.write_file"
-                    || result.name == "workspace.apply_patch")
-            {
-                hydrated.push(result);
-                continue;
-            }
+        let path = direct_output_path(profile)?;
+        let file = self
+            .workspace_repository
+            .write_text(run_id, &path, text)
+            .await?;
+        let metrics = TextMetrics::from_text(&file.text);
+        self.checkpoint_workspace_file(
+            run_id,
+            update_run_status,
+            "direct_output_capture",
+            "direct_output_captured",
+            json!({
+                "round": round,
+                "path": file.path.as_str(),
+                "chars": metrics.chars,
+                "words": metrics.words,
+                "sha256": file.sha256.as_str(),
+                "modelResponsePath": model_response_path,
+            }),
+            file.path.clone(),
+        )
+        .await?;
 
-            let Some(path) = result
-                .structured
-                .get("path")
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-            else {
-                hydrated.push(result);
+        Ok(Some(file.path))
+    }
+}
+
+fn remember_seen_child_results_from_await(
+    tool_results: &[AgentToolResult],
+    seen_task_ids: &mut HashSet<String>,
+) {
+    for result in tool_results {
+        if result.name != AGENT_AWAIT || result.is_error {
+            continue;
+        }
+        let Some(tasks) = result.structured.get("tasks").and_then(Value::as_array) else {
+            continue;
+        };
+        for task in tasks {
+            let Some(status) = task.get("status").and_then(Value::as_str) else {
                 continue;
             };
-            let workspace_path = WorkspacePath::parse(path)?;
-            let file = self
-                .workspace_repository
-                .read_text(run_id, &workspace_path)
-                .await?;
-            result.content = format!(
-                "{}\n\nFull content of {}:\n{}",
-                result.content,
-                file.path.as_str(),
-                file.text
-            );
-            self.event(
-                run_id,
-                AgentRunEventLevel::Debug,
-                "context_tool_result_hydrated",
-                json!({
-                    "round": round,
-                    "callId": result.call_id.as_str(),
-                    "path": file.path.as_str(),
-                    "bytes": file.bytes,
-                }),
-            )
-            .await?;
-            hydrated.push(result);
+            if !matches!(status, "completed" | "failed" | "cancelled") {
+                continue;
+            }
+            if let Some(task_id) = task
+                .get("taskId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                seen_task_ids.insert(task_id.to_string());
+            }
         }
-
-        Ok(hydrated)
     }
+}
+
+fn completion_tool_name(exit_policy: AgentInvocationExitPolicy) -> &'static str {
+    match exit_policy {
+        AgentInvocationExitPolicy::RunFinishAllowed => "workspace_finish",
+        AgentInvocationExitPolicy::TaskReturnRequired => "task_return",
+    }
+}
+
+fn drift_recovery_attempt_limit(max_rounds: usize) -> usize {
+    max_rounds.saturating_sub(1)
+}
+
+/// Build the corrective `user` message we inject when the model returns a
+/// turn with zero tool calls. The phrasing covers the common drift modes:
+///
+/// * **Post-commit drift** (committed_count > 0): model committed a chat
+///   message but then replied with plain text instead of calling
+///   `workspace_finish`. We tell it that clean completion still requires
+///   `workspace_finish`, and that workspace edits only affect the chat after
+///   another `workspace_commit`.
+/// * **No-commit drift** (committed_count == 0): model bypassed the tool
+///   workflow entirely. We tell it that every turn must use a tool until
+///   `workspace_finish`.
+/// * **Child drift** (TaskReturnRequired): return-mode subagents cannot
+///   commit or finish the run, so we direct them back to `task_return`.
+///
+fn build_drift_recovery_nudge(
+    committed_count: usize,
+    attempt: usize,
+    direct_output_path: Option<&WorkspacePath>,
+    exit_policy: AgentInvocationExitPolicy,
+) -> String {
+    match exit_policy {
+        AgentInvocationExitPolicy::RunFinishAllowed => {
+            let direct_output_hint = direct_output_path
+                .map(|path| {
+                    format!(
+                        " I saved your direct text to {}. If that text is the intended reply, call workspace_commit with path \"{}\" before workspace_finish.",
+                        path.as_str(),
+                        path.as_str()
+                    )
+                })
+                .unwrap_or_default();
+
+            if committed_count > 0 {
+                format!(
+                    "[system reminder, direct output recovery attempt {attempt}] You replied with \
+                     plain text but the run is still open. You have committed {committed_count} \
+                     message(s) to the chat via workspace_commit; complete cleanly by calling \
+                     workspace_finish. If you need to revise the committed content, update the workspace file with \
+                     workspace_apply_patch or workspace_write_file, then call workspace_commit again \
+                     before workspace_finish.{direct_output_hint} Do NOT repeat the content in plain text; \
+                     continue through Agent tools."
+                )
+            } else {
+                format!(
+                    "[system reminder, direct output recovery attempt {attempt}] You replied with \
+                     plain text, but this run must continue through Agent tools until workspace_finish. \
+                     Inspect the workspace if needed, produce the answer through workspace_write_file \
+                     and workspace_commit, then call workspace_finish.{direct_output_hint} \
+                     Do NOT answer directly in plain text."
+                )
+            }
+        }
+        AgentInvocationExitPolicy::TaskReturnRequired => {
+            let direct_output_hint = direct_output_path
+                .map(|path| {
+                    format!(
+                        " I saved your direct text to {}. If it is useful, summarize it or reference that path in task_return.artifacts.",
+                        path.as_str()
+                    )
+                })
+                .unwrap_or_default();
+            format!(
+                "[system reminder, direct output recovery attempt {attempt}] You replied with \
+                 plain text, but this delegated task must end through task_return. \
+                 Call task_return with a concise summary, status, and any useful findings, warnings, \
+                 questions, next actions, or artifact paths.{direct_output_hint} Do NOT answer directly \
+                 in plain text."
+            )
+        }
+    }
+}
+
+fn direct_output_path(profile: &ResolvedAgentProfile) -> Result<WorkspacePath, ApplicationError> {
+    let message_body_path = WorkspacePath::parse(&profile.output.message_body_path)?;
+    let root = message_body_path
+        .as_str()
+        .split('/')
+        .next()
+        .unwrap_or("output");
+    WorkspacePath::parse(format!("{root}/direct_output.md")).map_err(ApplicationError::from)
 }
 
 fn provider_state_summary(provider_state: &serde_json::Value) -> serde_json::Value {

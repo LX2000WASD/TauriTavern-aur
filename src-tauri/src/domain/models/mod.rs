@@ -1,12 +1,16 @@
 // Domain models
 pub mod agent;
+pub mod asset;
 pub mod avatar;
 pub mod background;
+pub mod bedrock_model;
 pub mod character;
 pub mod chat;
 pub mod extension;
 pub mod group;
+pub mod image_metadata;
 pub mod lan_sync;
+pub mod llm_connection;
 pub mod preset;
 pub mod quick_reply;
 pub mod secret;

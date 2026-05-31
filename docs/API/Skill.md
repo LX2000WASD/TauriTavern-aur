@@ -14,16 +14,22 @@ const skill = window.__TAURITAVERN__.api.skill;
 
 ```ts
 type TauriTavernSkillApi = {
-  list(): Promise<TauriTavernSkillIndexEntry[]>;
-  listFiles(options: { name: string }): Promise<TauriTavernSkillFileRef[]>;
+  list(options?: { scope?: TauriTavernSkillScopeFilter }): Promise<TauriTavernSkillIndexEntry[]>;
+  listFiles(options: { scope?: TauriTavernSkillScope; name: string }): Promise<TauriTavernSkillFileRef[]>;
   pickImportArchive(): Promise<TauriTavernSkillImportInput | null>;
   discardPickedImport(input?: TauriTavernSkillImportInput | null): Promise<void>;
-  previewImport(input: TauriTavernSkillImportInput): Promise<TauriTavernSkillImportPreview>;
+  downloadImport(options: { url: string }): Promise<TauriTavernSkillImportInput>;
+  previewImport(options: {
+    input: TauriTavernSkillImportInput;
+    targetScope?: TauriTavernSkillScope;
+  }): Promise<TauriTavernSkillImportPreview>;
   installImport(request: {
     input: TauriTavernSkillImportInput;
+    targetScope?: TauriTavernSkillScope;
     conflictStrategy?: 'skip' | 'replace';
   }): Promise<TauriTavernSkillInstallResult>;
   readFile(options: {
+    scope?: TauriTavernSkillScope;
     name: string;
     path: string;
     startLine?: number;
@@ -31,16 +37,29 @@ type TauriTavernSkillApi = {
     startChar?: number;
     maxChars?: number;
   }): Promise<TauriTavernSkillReadResult>;
-  export(options: { name: string }): Promise<TauriTavernSkillExportPayload>;
-  exportSkill(options: { name: string }): Promise<TauriTavernSkillExportPayload>;
-  delete(options: { name: string }): Promise<void>;
-  deleteSkill(options: { name: string }): Promise<void>;
+  writeFile(options: {
+    scope?: TauriTavernSkillScope;
+    name: string;
+    path: string;
+    content: string;
+    expectedSha256?: string;
+  }): Promise<TauriTavernSkillReadResult>;
+  export(options: { scope?: TauriTavernSkillScope; name: string }): Promise<TauriTavernSkillExportPayload>;
+  delete(options: { scope?: TauriTavernSkillScope; name: string }): Promise<void>;
+  move(request: {
+    name: string;
+    fromScope: TauriTavernSkillScope;
+    toScope: TauriTavernSkillScope;
+    conflictStrategy?: 'skip' | 'replace';
+  }): Promise<TauriTavernSkillInstallResult>;
 };
 ```
 
+`TauriTavernSkillScope` 分为 `global` / `preset` / `profile` / `character`。未显式传入 scope 的旧无归属操作按 `global` 处理。
+
 ## 导入输入
 
-用户从本机选择 `.ttskill` / `.zip` 时应优先调用 `pickImportArchive()`。它只负责唤起系统文件选择器并返回：
+用户从本机选择 `.zip` Skill 归档时应优先调用 `pickImportArchive()`；历史 `.ttskill` 归档仍保持导入兼容。该方法只负责唤起系统文件选择器并返回：
 
 ```ts
 { kind: 'archiveFile', path: string }
@@ -49,6 +68,8 @@ type TauriTavernSkillApi = {
 用户取消选择时返回 `null`。实际解包、校验、hash、冲突判断与安装仍必须走 `previewImport()` / `installImport()`。
 
 移动端文件选择器可能返回宿主私有的临时归档路径。调用方如果放弃这次导入（例如关闭面板、重新选择、删除当前 Skill）必须调用 `discardPickedImport(input)` 释放该临时文件；`installImport()` 成功或失败后会自动释放对应的已选归档。
+
+`downloadImport({ url })` 由 Rust 后端下载远程 `SKILL.md`，并返回等价的 `inlineFiles` 导入输入。当前仅支持 HTTPS raw `SKILL.md` 单文件链接；完整解包、frontmatter 校验、hash、冲突判断与安装仍必须继续走 `previewImport()` / `installImport()`。
 
 ```ts
 type TauriTavernSkillImportInput =
@@ -105,15 +126,22 @@ type action = 'installed' | 'replaced' | 'already_installed' | 'skipped';
 - 只能读取已安装 Skill 内的 UTF-8 文本文件。
 - `path` 必须是 Skill 相对路径。
 - 支持 `startLine` / `lineCount` 行范围，或 `startChar` / `maxChars` 字符范围；两种范围不能混用。
-- `maxChars` 省略时默认 20000，后端最大 80000。
+- `maxChars` 省略时默认 80000；`api.skill.readFile` 最大 80000。Agent run 内的 `skill.read` 不使用此 Host API 上限，而是由 Agent Profile 的 `maxReadCharsPerCall` / `maxReadCharsPerRun` 控制。
 - 二进制文件、非法路径、symlink escape、缺失文件都会 reject。
 
-`export()` / `exportSkill()`：
+`writeFile()`：
 
-- 返回 base64 编码的 `.ttskill` zip。
-- `.ttskill` 只包含 Skill 文件本身；不会写入会改变内容 hash 的导出诊断文件。
+- 只写入已安装 Skill 内的 UTF-8 文本文件。
+- `expectedSha256` 用于乐观并发校验；hash 不匹配时后端应 reject。
+- 前端不做本地伪保存，写入必须经过 Host API。
 
-`delete()` / `deleteSkill()`：
+`export()`：
+
+- 返回 base64 编码的 zip，默认文件名使用 `.zip` 扩展名。
+- zip 内只包含 Skill 文件本身；不会写入会改变内容 hash 的导出诊断文件。
+- `.ttskill` 是历史兼容扩展名，仍可导入，但不再作为默认导出扩展名。
+
+`delete()`：
 
 - 删除一个已安装 Skill 的索引记录与文件目录。
 - 不会触发 source-ref 的增量解绑；这是用户显式删除 Skill 的管理动作。

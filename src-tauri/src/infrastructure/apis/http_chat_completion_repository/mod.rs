@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use reqwest::header::AUTHORIZATION;
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Client, RequestBuilder, StatusCode};
 use serde_json::Value;
 
@@ -13,6 +13,7 @@ use crate::domain::repositories::chat_completion_repository::{
 };
 use crate::infrastructure::http_client_pool::{HttpClientPool, HttpClientProfile};
 
+mod aws_bedrock;
 mod claude;
 mod cohere;
 mod gemini_interactions;
@@ -20,7 +21,9 @@ mod makersuite;
 mod normalizers;
 mod openai;
 mod openai_responses;
+mod response_body;
 mod vertexai;
+mod workers_ai;
 
 #[derive(Debug, Clone, Copy)]
 struct PromptCachePerformanceUsage {
@@ -177,27 +180,51 @@ impl HttpChatCompletionRepository {
         Self::apply_extra_headers_with_filter(request, headers, |_, _| false)
     }
 
+    fn apply_additional_headers(
+        request: RequestBuilder,
+        config: &ChatCompletionApiConfig,
+    ) -> RequestBuilder {
+        Self::apply_extra_headers(request, &config.additional_headers)
+    }
+
     fn apply_extra_headers_with_filter<F>(
-        mut request: RequestBuilder,
+        request: RequestBuilder,
         headers: &HashMap<String, String>,
         mut should_skip: F,
     ) -> RequestBuilder
     where
         F: FnMut(&str, &str) -> bool,
     {
+        let mut header_map = HeaderMap::new();
+
         for (key, value) in headers {
             if should_skip(key, value) {
                 continue;
             }
 
-            if key.trim().is_empty() || value.trim().is_empty() {
+            let key = key.trim();
+            let value = value.trim();
+            if key.is_empty() || value.is_empty() {
                 continue;
             }
 
-            request = request.header(key.as_str(), value.as_str());
+            let header_name = match HeaderName::from_bytes(key.as_bytes()) {
+                Ok(header_name) => header_name,
+                Err(_) => return request.header(key, value),
+            };
+            let header_value = match HeaderValue::from_str(value) {
+                Ok(header_value) => header_value,
+                Err(_) => return request.header(header_name, value),
+            };
+
+            header_map.insert(header_name, header_value);
         }
 
-        request
+        if header_map.is_empty() {
+            request
+        } else {
+            request.headers(header_map)
+        }
     }
 
     async fn map_error_response(
@@ -461,13 +488,26 @@ impl ChatCompletionRepository for HttpChatCompletionRepository {
             | ChatCompletionSource::Groq
             | ChatCompletionSource::Moonshot
             | ChatCompletionSource::Chutes
-            | ChatCompletionSource::SiliconFlow
             | ChatCompletionSource::Zai => openai::list_models(self, config, source_name).await,
+            ChatCompletionSource::SiliconFlow => {
+                openai::list_models_with_path(
+                    self,
+                    config,
+                    source_name,
+                    "/models?type=text&sub_type=chat",
+                )
+                .await
+            }
+            ChatCompletionSource::WorkersAi => workers_ai::list_models(self, config).await,
             ChatCompletionSource::Cohere => cohere::list_models(self, config).await,
             ChatCompletionSource::NanoGpt => {
                 openai::list_models_with_path(self, config, source_name, "/models?detailed=true")
                     .await
             }
+            ChatCompletionSource::MiniMax => Err(DomainError::InvalidData(
+                "MiniMax does not expose dynamic model listing; status bypass belongs to the application service".to_string(),
+            )),
+            ChatCompletionSource::AwsBedrock => aws_bedrock::list_models(self, config).await,
             ChatCompletionSource::Claude => claude::list_models(self, config).await,
             ChatCompletionSource::Makersuite => makersuite::list_models(self, config).await,
             ChatCompletionSource::VertexAi => vertexai::list_models(self, config).await,
@@ -492,7 +532,9 @@ impl ChatCompletionRepository for HttpChatCompletionRepository {
             | ChatCompletionSource::NanoGpt
             | ChatCompletionSource::Chutes
             | ChatCompletionSource::SiliconFlow
-            | ChatCompletionSource::Zai => {
+            | ChatCompletionSource::WorkersAi
+            | ChatCompletionSource::Zai
+            | ChatCompletionSource::MiniMax => {
                 openai::generate(self, config, endpoint_path, payload, source_name)
                     .await
                     .map(ChatCompletionRepositoryGenerateResponse::from_body)
@@ -537,6 +579,9 @@ impl ChatCompletionRepository for HttpChatCompletionRepository {
             ChatCompletionSource::Claude => {
                 claude::generate(self, config, endpoint_path, payload, source_name).await
             }
+            ChatCompletionSource::AwsBedrock => {
+                aws_bedrock::generate(self, config, endpoint_path, payload).await
+            }
             ChatCompletionSource::Makersuite => {
                 makersuite::generate(self, config, endpoint_path, payload).await
             }
@@ -566,7 +611,9 @@ impl ChatCompletionRepository for HttpChatCompletionRepository {
             | ChatCompletionSource::NanoGpt
             | ChatCompletionSource::Chutes
             | ChatCompletionSource::SiliconFlow
-            | ChatCompletionSource::Zai => {
+            | ChatCompletionSource::WorkersAi
+            | ChatCompletionSource::Zai
+            | ChatCompletionSource::MiniMax => {
                 openai::generate_stream(
                     self,
                     config,
@@ -639,6 +686,10 @@ impl ChatCompletionRepository for HttpChatCompletionRepository {
                     cancel,
                 )
                 .await
+            }
+            ChatCompletionSource::AwsBedrock => {
+                aws_bedrock::generate_stream(self, config, endpoint_path, payload, sender, cancel)
+                    .await
             }
             ChatCompletionSource::Makersuite => {
                 makersuite::generate_stream(self, config, endpoint_path, payload, sender, cancel)
@@ -753,8 +804,11 @@ mod tests {
             api_key: "saved-secret".to_string(),
             authorization_header: Some("Bearer override".to_string()),
             extra_headers: HashMap::new(),
+            additional_headers: HashMap::new(),
             anthropic_beta_header_mode:
                 crate::domain::repositories::chat_completion_repository::AnthropicBetaHeaderMode::None,
+            aws_bedrock_custom_response_path: None,
+            aws_bedrock_custom_stream_path: None,
         };
 
         let request = Client::new().get("https://example.com");
@@ -769,6 +823,38 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert_eq!(values, vec!["Bearer override"]);
+    }
+
+    #[test]
+    fn additional_headers_replace_existing_header_values() {
+        let config = ChatCompletionApiConfig {
+            base_url: "https://example.com/v1".to_string(),
+            api_key: "saved-secret".to_string(),
+            authorization_header: None,
+            extra_headers: HashMap::new(),
+            additional_headers: HashMap::from([(
+                "Authorization".to_string(),
+                "Bearer final".to_string(),
+            )]),
+            anthropic_beta_header_mode:
+                crate::domain::repositories::chat_completion_repository::AnthropicBetaHeaderMode::None,
+            aws_bedrock_custom_response_path: None,
+            aws_bedrock_custom_stream_path: None,
+        };
+
+        let request = Client::new().get("https://example.com");
+        let request = HttpChatCompletionRepository::apply_openai_auth(request, &config);
+        let request = HttpChatCompletionRepository::apply_additional_headers(request, &config);
+        let request = request.build().expect("request should build");
+
+        let values = request
+            .headers()
+            .get_all(AUTHORIZATION)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .collect::<Vec<_>>();
+
+        assert_eq!(values, vec!["Bearer final"]);
     }
 
     #[test]

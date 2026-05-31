@@ -6,22 +6,23 @@
 
 ## 1. 当前基线
 
-截至 2026-05-05，Agent 当前核心已经落地：
+截至 2026-05-27，Agent 当前核心已经落地：
 
 - Rust 后端拥有 Agent domain model、runtime、workspace、journal、checkpoint、commit bridge。
 - 聊天删除会清理对应 Agent chat workspace；active run 存在时删除 fail-fast。
 - 前端 Host ABI 已挂载 `window.__TAURITAVERN__.api.agent`。
 - Agent System 扩展开关开启时，前端将普通发送、regenerate 与 overswipe 新候选生成接入 Agent；普通切换已有 swipe 候选仍保持 Legacy swipe 行为。
-- Agent 启动仍通过 `PromptSnapshot` 兼容桥进入；`GenerationIntent + ContextFrame` 尚未接管 context assembly。
-- `startRunFromLegacyGenerate()` 使用 Legacy dryRun 捕获 `chatCompletionPayload` 与本轮最终 `worldInfoActivation`。
+- Agent 启动仍通过 `PromptSnapshot` 兼容桥进入；root run 已支持 Frontend PromptAssemblyBroker 独立组装 Profile preset/model，`GenerationIntent + ContextFrame` 尚未完全接管 context assembly。
+- `startRunFromLegacyGenerate()` 使用 Legacy dryRun 捕获 `FrozenRunInputSnapshot`、当前 prompt seed 与本轮最终 `worldInfoActivation`。
 - LLM 调用复用 `ChatCompletionService::generate_exchange_with_cancel()`，不得绕过现有 provider、secret、日志、endpoint policy、iOS policy、prompt cache 和取消链路。Responses WebSocket 建连已收敛到 `HttpClientPool` 的 ChatCompletion WebSocket profile。
 - Tool loop 由 Rust runtime 独占推进，不递归调用前端 `Generate()`。
 - Agent runtime 已使用 canonical model IR，不再把 OpenAI-compatible raw JSON 当作运行时事实。
 - `provider_state` 已用于 run-scoped continuation。OpenAI Responses 通过它驱动 persistent WebSocket、incremental input 与 `previous_response_id`。
 - Agent Skill repository/service、导入导出、embedded skill 导入确认、`api.skill`、`skill.list` / `skill.search` / `skill.read` 已落地。
 - Phase 3 Agent Profile 基线已落地：built-in `default-writer`、file repository、resolver、run snapshot、tool/skill/workspace/output policy、tool budget 与 max rounds。
+- Profile `preset.mode = "ref"` 可加载独立 OpenAI/chat-completion preset；`model.mode = "connectionRef"` + `modelId` 可通过 LLM Connection 解耦 preset source/model，并在 runtime 发送前再次权威覆盖 payload。
 - Profile `run.modelRetry` 已落地，默认对单次模型调用的 rate limit / transient transport-provider 错误重试 3 次，间隔 3000ms；非瞬时契约错误继续 fail-fast。
-- `instructions.agentSystemPrompt` 可完整替换默认 Agent system prompt；缺省时使用 runtime 默认 prompt。Preset / PromptManager 只控制其位置锚点，runtime 在该位置替换 Profile 内容。`tools.toolDescriptions` 可替换 model-facing tool/property descriptions；缺省时使用默认描述。
+- `instructions.agentSystemPrompt` 可完整替换默认 Agent system prompt；缺省时使用 resolved profile 默认 prompt。Preset / PromptManager 控制其位置与 role；前端在该位置 materialize Profile 内容，runtime 只消费最终 messages。`tools.toolDescriptions` 可替换 model-facing tool/property descriptions；缺省时使用默认描述。
 
 历史计划只保留为这些不变量：
 
@@ -43,9 +44,14 @@ api.agent.subscribe(runId, handler, options?)
 api.agent.cancel(runId)
 api.agent.readEvents(input)
 api.agent.readWorkspaceFile(input)
+api.agent.readModelTurn(input)
+api.agent.profiles.*
+api.agent.promptAssembly.prepare(input)
+api.agent.promptAssembly.buildSnapshot(input)
+api.agent.tools.list()
 ```
 
-启动输入支持可选 `profileId`。后端 Profile 管理 Tauri commands 已注册，但尚未封装到 `window.__TAURITAVERN__.api.agent`。
+启动输入支持可选 `profileId`。Profile 管理、prompt assembly broker 与 tools list 已封装到 `window.__TAURITAVERN__.api.agent`。
 
 明确不存在公共 `api.agent.startRun()` alias。
 
@@ -140,7 +146,7 @@ Tool registry 只产 canonical `AgentToolSpec`，不再暴露 OpenAI-shaped `ope
 | `workspace.list_files` | `workspace_list_files` | read-only |
 | `workspace.search_files` | `workspace_search_files` | read-only |
 | `workspace.read_file` | `workspace_read_file` | read-only |
-| `workspace.write_file` | `workspace_write_file` | mutating |
+| `workspace.write_file` | `workspace_write_file` | mutating；默认 replace，支持 append 原样追加 |
 | `workspace.apply_patch` | `workspace_apply_patch` | mutating |
 | `workspace.finish` | `workspace_finish` | control |
 
@@ -160,18 +166,22 @@ Tool registry 只产 canonical `AgentToolSpec`，不再暴露 OpenAI-shaped `ope
 - Recoverable tool error：模型参数、路径字符串、可见/可写策略、文件不存在、chat message index 不存在、读取范围非法、结果超过工具预算、patch 未完整读取、sha 过期、匹配 0 次或多次等模型可修正问题。返回 `AgentToolResult { is_error: true }`，写入 `tool_call_failed` warn event，并作为 tool message 回填下一轮模型。
 - Fatal runtime error：journal 写入失败、workspace repository 内部 IO 错误、chat JSONL 损坏、manifest/checkpoint 损坏、模型响应结构不可解析、取消、序列化失败、状态机错误等宿主级问题。直接让 run 进入 failed 或 cancelled。
 
-当前已落地 recent hydration：
+当前工具结果不做自动内容补入：
 
-- 前 5 轮 `workspace.write_file` / `workspace.apply_patch` 成功结果会读取目标 workspace 文件，将完整文本加入下一轮模型上下文。
-- hydration 只影响 model request，不改变 workspace/journal 真相。
-- hydration 会写 `context_tool_result_hydrated` debug event。
+- `workspace.write_file` / `workspace.apply_patch` 成功结果只以 tool result 摘要、结构化元数据与 resource refs 回填模型。
+- runtime 不再自动读取完整 workspace 文件内容并拼入下一轮 model request。
+- 后续 rewrite / patch 依赖 workspace 工具维护的 read-state；模型需要完整文件内容时必须显式调用 `workspace.read_file`。
 
 ## 7. 当前运行流
 
 ```text
 api.agent.startRunFromLegacyGenerate(input?)
   ↓
-Legacy Generate dryRun 捕获 chatCompletionPayload 与 worldInfoActivation
+Legacy Generate dryRun 捕获 FrozenRunInputSnapshot / current prompt seed / worldInfoActivation
+  ↓
+prepare_agent_prompt_assembly(dto)
+  ↓
+若 preset.ref：Frontend PromptAssemblyBroker 用独立 preset/model 真实组装 promptSnapshot
   ↓
 前端解析 chatRef / stableChatId
   ↓
@@ -198,7 +208,7 @@ workspace.commit 触发 host bridge 写入同一 chat message
 workspace.finish 收尾并提交 persist projection
 ```
 
-工具循环轮数来自 `profile.tools.maxRounds`。超过后以 `agent.max_tool_rounds_exceeded` 失败。模型直接输出文本且不调用工具会以 `model.tool_call_required` 失败。前台 run 必须在 finish 前至少成功 commit 一次；后台 run 可以无 commit 完成。
+工具循环轮数来自 `profile.tools.maxRounds`。超过后以 `agent.max_tool_rounds_exceeded` 失败。模型直接输出文本且不调用工具会捕获到 workspace `direct_output.md` 并触发 soft drift recovery；direct output recovery 没有独立的一次性上限，只要仍有下一轮模型调用预算就继续纠偏，直到恢复、取消或在 `maxRounds` 边界以 `model.tool_call_required` 失败 / `run_partial_success` 收口。前台 run 必须在 finish 前至少成功 commit 一次；后台 run 可以无 commit 完成。
 
 ## 8. 后续实施顺序
 
@@ -287,11 +297,13 @@ Phase 3 基线已在 Agent tool 层接入 Skill 可见性、deny policy 与 read
 - Profile 控制 tool allow/deny、`toolDescriptions`、tool budget、`maxRounds`。
 - Profile 控制 `skill.list` / `skill.search` / `skill.read` 可见性与 read budget。
 - Profile 控制 workspace roots 与 messageBody artifact。
-- `agentSystemPrompt` 内容由 Profile 独占；Preset 只控制 PromptManager 中的位置锚点。
+- `agentSystemPrompt` 内容由 Profile 独占；Preset 控制 PromptManager 中的位置与 role。
+- `preset.mode = "ref"` + Frontend PromptAssemblyBroker 已支持 root run 独立 preset 组装；`model.mode = "connectionRef"` 已支持独立 LLM Connection 与 `modelId`。
 
 仍待：
 
-- provider switch policy 与 ContextFrame 资源预算。
+- 运行中 subagent / handoff prompt assembly handshake、invocation-scoped prompt snapshot 与 provider_state。
+- 多 Agent provider/model switch policy 与 ContextFrame 资源预算。
 - preset / character author resources 复用 Skill-like 索引与 source ref 语义，不另建平行资源系统。
 - Plan node 若锁定 profile，runtime 必须拒绝模型自行切换。
 

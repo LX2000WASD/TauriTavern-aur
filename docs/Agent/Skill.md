@@ -55,7 +55,8 @@ data_root/_tauritavern/skills/
 
 - `inlineFiles`：Preset / 角色卡嵌入 Skill 的文件列表。
 - `directory`：本地 Skill 目录。
-- `archiveFile`：`.ttskill` zip 包。
+- `archiveFile`：zip 包；`.ttskill` 作为历史扩展名保持导入兼容。
+- `downloadImport()`：Host API 后端下载远程 HTTPS raw `SKILL.md` 后转为 `inlineFiles`；当前不递归抓取远程目录。
 
 导入流程：
 
@@ -76,8 +77,9 @@ materialize input into .staging
 
 导出：
 
-- `api.skill.export({ name })` 返回 `{ fileName, contentBase64, sha256 }`。
-- `.ttskill` 内只包含 Skill 文件本身，不写入会改变内容 hash 的诊断 sidecar。
+- `api.skill.export({ scope, name })` 返回 `{ fileName, contentBase64, sha256 }`；`scope` 省略时按全局 Skill 处理。
+- 默认导出文件名使用 `.zip` 扩展名；归档内只包含 Skill 文件本身，不写入会改变内容 hash 的诊断 sidecar。
+- `.ttskill` 是历史兼容扩展名，仍可导入，但不再作为默认导出扩展名。
 
 ## Agent 读取
 
@@ -86,6 +88,8 @@ materialize input into .staging
 - 只读。
 - 返回当前 Profile 可见的已安装 Skill 索引摘要。
 - `skills.visible` 支持具体 Skill name 或 `"*"`；`skills.deny` 优先。
+- root 与 child invocation 都使用同一套 active scope 顺序：`global -> preset -> profile -> character`。后出现的 scope 覆盖同名 Skill；Profile policy 再按 Skill name 过滤可见性。
+- return-mode child 使用 target Profile 的 `skills` policy。`preset.ref` child 使用 target Profile 的 preset scope；`currentPromptSnapshot` child 使用 root run 启动时固化的 ambient preset scope；character scope 来自 root run 固化的 ambient character ref。
 
 `skill.read`：
 
@@ -95,7 +99,7 @@ materialize input into .staging
 - 只能读取当前 Profile 可见且未 deny 的 Skill。
 - 支持行范围和字符范围；两种范围不能混用。
 - 只能读取 UTF-8 文本文件；二进制文件返回可恢复 tool error。
-- `max_chars` 受 `maxReadCharsPerCall` 与 `maxReadCharsPerRun` 控制；超预算返回可恢复 tool error。
+- `max_chars` 受当前 Agent Profile 的 `maxReadCharsPerCall` 与 `maxReadCharsPerRun` 控制；超预算返回可恢复 tool error。未拿到 Profile 专属预算的非 Agent Skill 管理读取使用默认 80000 字符边界。
 - 结果写入 Agent journal / tool result，并作为后续模型上下文的一部分回填。
 
 `skill.search`：

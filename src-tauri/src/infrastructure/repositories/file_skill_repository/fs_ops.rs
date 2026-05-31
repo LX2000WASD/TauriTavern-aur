@@ -1,11 +1,16 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use uuid::Uuid;
 
 use super::MAX_SINGLE_FILE_BYTES;
 use super::paths::normalize_skill_path;
 use crate::domain::errors::DomainError;
+
+pub(super) struct SkillDirCleanup {
+    pub(super) name: String,
+    pub(super) path: PathBuf,
+}
 
 pub(super) fn copy_dir_contents(source: &Path, destination: &Path) -> Result<(), DomainError> {
     fs::create_dir_all(destination).map_err(|error| {
@@ -77,7 +82,54 @@ pub(super) fn copy_dir_contents(source: &Path, destination: &Path) -> Result<(),
     Ok(())
 }
 
-pub(super) fn activate_package_dir(source: &Path, target: &Path) -> Result<(), DomainError> {
+pub(super) fn copy_skill_dir_to_empty_target(
+    source: &Path,
+    target: &Path,
+    name: &str,
+) -> Result<(), DomainError> {
+    if target.starts_with(source) {
+        return Err(DomainError::InvalidData(format!(
+            "Skill target directory cannot be inside source directory: {}",
+            target.display()
+        )));
+    }
+    if target.exists() {
+        return Err(DomainError::InvalidData(format!(
+            "Skill target directory already exists without an index entry: {}",
+            target.display()
+        )));
+    }
+
+    if let Err(error) = copy_dir_contents(source, target) {
+        return Err(cleanup_after_copy_error(target, name, error));
+    }
+    Ok(())
+}
+
+pub(super) struct PreparedSkillDirReplacement {
+    target: PathBuf,
+    backup: PathBuf,
+    name: String,
+}
+
+impl PreparedSkillDirReplacement {
+    pub(super) fn rollback(&self) -> Result<(), DomainError> {
+        remove_dir_if_exists(&self.target)?;
+        copy_skill_dir_to_empty_target(&self.backup, &self.target, &self.name)?;
+        remove_dir_if_exists(&self.backup)
+    }
+
+    pub(super) fn discard_backup(&self) -> Result<(), DomainError> {
+        remove_dir_if_exists(&self.backup)
+    }
+}
+
+pub(super) fn prepare_skill_dir_replacement(
+    source: &Path,
+    target: &Path,
+    name: &str,
+) -> Result<PreparedSkillDirReplacement, DomainError> {
+    ensure_installed_skill_dir(target, name)?;
     let backup = target.with_file_name(format!(
         ".backup-{}-{}",
         target
@@ -86,45 +138,44 @@ pub(super) fn activate_package_dir(source: &Path, target: &Path) -> Result<(), D
             .unwrap_or("skill"),
         Uuid::new_v4().simple()
     ));
-    let had_target = target.exists();
-    if had_target {
-        fs::rename(target, &backup).map_err(|error| {
-            DomainError::InternalError(format!(
-                "Failed to move existing Skill '{}' to backup '{}': {}",
-                target.display(),
+
+    copy_skill_dir_to_empty_target(target, &backup, name)?;
+    if let Err(error) = remove_dir_if_exists(target) {
+        return Err(match remove_dir_if_exists(&backup) {
+            Ok(()) => error,
+            Err(cleanup_error) => DomainError::InternalError(format!(
+                "{}; additionally failed to clean up Skill directory backup '{}': {}",
+                error,
                 backup.display(),
-                error
-            ))
-        })?;
+                cleanup_error
+            )),
+        });
     }
 
-    let result = fs::rename(source, target).or_else(|rename_error| {
-        copy_dir_contents(source, target)?;
-        fs::remove_dir_all(source).map_err(|remove_error| {
-            DomainError::InternalError(format!(
-                "Failed to remove Skill staging directory after copy fallback. Rename error: {}; remove error: {}",
-                rename_error, remove_error
-            ))
-        })
-    });
+    let replacement = PreparedSkillDirReplacement {
+        target: target.to_path_buf(),
+        backup,
+        name: name.to_string(),
+    };
 
-    match result {
-        Ok(()) => {
-            if had_target {
-                cleanup_dir(&backup);
-            }
-            Ok(())
-        }
-        Err(error) => {
-            if had_target {
-                let _ = fs::rename(&backup, target);
-            }
-            Err(error)
-        }
+    if let Err(error) = copy_dir_contents(source, target) {
+        let cleanup_error = cleanup_after_copy_error(target, name, error);
+        return Err(match replacement.rollback() {
+            Ok(()) => cleanup_error,
+            Err(restore_error) => DomainError::InternalError(format!(
+                "{}; additionally failed to restore Skill directory backup '{}' -> '{}': {}",
+                cleanup_error,
+                replacement.backup.display(),
+                target.display(),
+                restore_error
+            )),
+        });
     }
+
+    Ok(replacement)
 }
 
-pub(super) fn delete_installed_skill_dir(path: &Path, name: &str) -> Result<(), DomainError> {
+pub(super) fn ensure_installed_skill_dir(path: &Path, name: &str) -> Result<(), DomainError> {
     let metadata = fs::symlink_metadata(path).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             DomainError::NotFound(format!("Skill directory not found: {name}"))
@@ -147,6 +198,11 @@ pub(super) fn delete_installed_skill_dir(path: &Path, name: &str) -> Result<(), 
         )));
     }
 
+    Ok(())
+}
+
+pub(super) fn delete_installed_skill_dir(path: &Path, name: &str) -> Result<(), DomainError> {
+    ensure_installed_skill_dir(path, name)?;
     fs::remove_dir_all(path).map_err(|error| {
         DomainError::InternalError(format!(
             "Failed to delete Skill directory '{}': {}",
@@ -156,8 +212,98 @@ pub(super) fn delete_installed_skill_dir(path: &Path, name: &str) -> Result<(), 
     })
 }
 
+pub(super) fn cleanup_committed_skill_dirs(
+    operation: &str,
+    dirs: &[SkillDirCleanup],
+) -> Result<(), DomainError> {
+    let mut errors = Vec::new();
+    for dir in dirs {
+        if let Err(error) = delete_installed_skill_dir(&dir.path, &dir.name) {
+            errors.push(format!("{}: {}", dir.path.display(), error));
+        }
+    }
+    committed_cleanup_result(operation, errors)
+}
+
+pub(super) fn remove_dir_if_exists(path: &Path) -> Result<(), DomainError> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(DomainError::InternalError(format!(
+            "Failed to remove Skill directory '{}': {}",
+            path.display(),
+            error
+        ))),
+    }
+}
+
+pub(super) fn rollback_prepared_skill_dir(target: &Path, error: DomainError) -> DomainError {
+    match remove_dir_if_exists(target) {
+        Ok(()) => error,
+        Err(cleanup_error) => DomainError::InternalError(format!(
+            "{}; additionally failed to roll back prepared Skill directory '{}': {}",
+            error,
+            target.display(),
+            cleanup_error
+        )),
+    }
+}
+
+pub(super) fn rollback_prepared_skill_dirs(targets: &[PathBuf], error: DomainError) -> DomainError {
+    let mut cleanup_errors = Vec::new();
+    for target in targets {
+        if let Err(cleanup_error) = remove_dir_if_exists(target) {
+            cleanup_errors.push(format!("{}: {}", target.display(), cleanup_error));
+        }
+    }
+
+    if cleanup_errors.is_empty() {
+        error
+    } else {
+        DomainError::InternalError(format!(
+            "{}; additionally failed to roll back prepared Skill directories: {}",
+            error,
+            cleanup_errors.join("; ")
+        ))
+    }
+}
+
+pub(super) fn rollback_prepared_skill_dir_replacement(
+    replacement: &PreparedSkillDirReplacement,
+    error: DomainError,
+) -> DomainError {
+    match replacement.rollback() {
+        Ok(()) => error,
+        Err(rollback_error) => DomainError::InternalError(format!(
+            "{}; additionally failed to roll back replaced Skill directory: {}",
+            error, rollback_error
+        )),
+    }
+}
+
 pub(super) fn cleanup_dir(path: &Path) {
     if path.exists() {
         let _ = fs::remove_dir_all(path);
+    }
+}
+
+fn cleanup_after_copy_error(target: &Path, name: &str, error: DomainError) -> DomainError {
+    match remove_dir_if_exists(target) {
+        Ok(()) => error,
+        Err(cleanup_error) => DomainError::InternalError(format!(
+            "{}; additionally failed to clean up prepared Skill directory for '{}': {}",
+            error, name, cleanup_error
+        )),
+    }
+}
+
+fn committed_cleanup_result(operation: &str, errors: Vec<String>) -> Result<(), DomainError> {
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(DomainError::InternalError(format!(
+            "{operation} committed but failed to clean up Skill directories: {}",
+            errors.join("; ")
+        )))
     }
 }

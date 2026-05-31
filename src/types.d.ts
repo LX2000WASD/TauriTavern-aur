@@ -1,9 +1,3 @@
-// Type declarations for modules without type definitions
-
-declare module 'crypto-browserify';
-declare module 'stream-browserify';
-declare module 'os-browserify/browser';
-declare module 'slidetoggle';
 declare module 'droll';
 declare module '@iconfu/svg-inject';
 
@@ -98,6 +92,7 @@ type TauriTavernAgentRunStatus =
     | 'awaiting_host_commit'
     | 'finishing'
     | 'completed'
+    | 'partial_success'
     | 'cancelling'
     | 'cancelled'
     | 'failed';
@@ -134,13 +129,15 @@ type TauriTavernAgentModelTurn = {
     };
     assistant: {
         text: string;
-        bytes: number;
+        totalChars: number;
+        totalWords: number;
         truncated: boolean;
     };
     reasoning: Array<{
         source: string;
         text: string;
-        bytes: number;
+        totalChars: number;
+        totalWords: number;
         truncated: boolean;
     }>;
     toolCalls: Array<{
@@ -154,6 +151,7 @@ type TauriTavernAgentProfileSummary = {
     id: string;
     displayName: string;
     description?: string;
+    directRunnable: boolean;
 };
 
 type TauriTavernAgentToolSpec = {
@@ -182,10 +180,13 @@ type TauriTavernAgentProfileDefinition = {
         required?: boolean;
     };
     model: {
-        mode: 'currentPromptSnapshot';
+        mode: 'currentPromptSnapshot' | 'connectionRef' | 'requiresConfiguration';
+        connectionRef?: string;
+        modelId?: string;
     };
     run: {
         presentation: TauriTavernAgentRunPresentation;
+        directRunnable: boolean;
         modelRetry: {
             maxRetries: number;
             intervalMs: number;
@@ -239,12 +240,45 @@ type TauriTavernAgentProfileDefinition = {
 type TauriTavernAgentProfilesApi = {
     list: () => Promise<{ profiles: TauriTavernAgentProfileSummary[] }>;
     load: (input: string | { profileId: string }) => Promise<{ profile: TauriTavernAgentProfileDefinition | null }>;
+    resolveSystemPrompt: (input?: string | { profileId?: string | null }) => Promise<{ agentSystemPrompt: string }>;
     save: (input: TauriTavernAgentProfileDefinition | { profile: TauriTavernAgentProfileDefinition }) => Promise<void>;
     delete: (input: string | { profileId: string }) => Promise<void>;
 };
 
 type TauriTavernAgentToolsApi = {
     list: () => Promise<{ tools: TauriTavernAgentToolSpec[] }>;
+};
+
+type TauriTavernAgentPromptAssemblyApi = {
+    prepare: (input: {
+        profileId?: string | null;
+        generationType?: string;
+        frozenRunInputSnapshot: Record<string, any>;
+        jsonSchema?: any;
+    }) => Promise<{
+        mode: 'currentPromptSnapshot' | 'frontendPromptAssembly';
+        request?: any;
+        assembly?: any;
+    }>;
+    buildSnapshot: (input: {
+        generationType?: string;
+        frozenRunInputSnapshot: Record<string, any>;
+        settings?: Record<string, any>;
+        presetSettings?: Record<string, any>;
+        modelId?: string | null;
+        profileId?: string | null;
+        agentContextPolicy?: Record<string, any>;
+        contextPolicy?: Record<string, any>;
+        agentSystemPrompt?: string | null;
+        agentTaskPrompt?: string | null;
+        requiredAgentPromptComponents?: string[];
+        jsonSchema?: any;
+    }) => Promise<{
+        promptSnapshot: any;
+        frozenRunInputSnapshot: any;
+        generationIntent: any;
+        assembly: any;
+    }>;
 };
 
 type TauriTavernAgentApi = {
@@ -254,6 +288,7 @@ type TauriTavernAgentApi = {
         generationType?: string;
         profileId?: string | null;
         promptSnapshot: any;
+        frozenRunInputSnapshot?: any;
         generationIntent?: any;
         presentation?: TauriTavernAgentRunPresentation;
         options?: { presentation?: TauriTavernAgentRunPresentation; stream?: boolean };
@@ -283,9 +318,10 @@ type TauriTavernAgentApi = {
     readWorkspaceFile: (input: {
         runId: string;
         path: string;
-    }) => Promise<{ path: string; text: string; bytes: number; sha256: string }>;
+    }) => Promise<{ path: string; text: string; chars: number; words: number; sha256: string }>;
     readModelTurn: (input: {
         runId: string;
+        invocationId?: string;
         round: number;
         maxChars?: number;
     }) => Promise<TauriTavernAgentModelTurn>;
@@ -296,10 +332,66 @@ type TauriTavernAgentApi = {
     ) => TauriTavernHostUnsubscribe;
     profiles: TauriTavernAgentProfilesApi;
     tools: TauriTavernAgentToolsApi;
+    promptAssembly: TauriTavernAgentPromptAssemblyApi;
     approveToolCall: () => never;
     listRuns: () => never;
     readDiff: () => never;
     rollback: () => never;
+};
+
+type TauriTavernLlmConnectionSummary = {
+    id: string;
+    displayName: string;
+    description?: string;
+    chatCompletionSource: string;
+    customApiFormat?: string;
+};
+
+type TauriTavernLlmConnectionDefinition = {
+    schemaVersion: number;
+    kind: 'tauritavern.llmConnection';
+    id: string;
+    displayName: string;
+    description?: string;
+    provider: {
+        chatCompletionSource: string;
+        customApiFormat?: string;
+    };
+    endpoint?: {
+        baseUrl?: string;
+        sourceSpecific?: Record<string, any>;
+    };
+    auth: {
+        secretRef: {
+            key: string;
+            id: string;
+            labelSnapshot?: string;
+        };
+    };
+    routing?: {
+        reverseProxy?: {
+            url: string;
+        };
+    };
+    adapterHints?: {
+        promptPostProcessing?: string;
+        customIncludeHeaders?: string;
+        customIncludeBody?: string;
+        customExcludeBody?: string;
+    };
+    capabilities?: {
+        streaming?: string;
+        toolCalling?: string;
+    };
+};
+
+type TauriTavernLlmConnectionsApi = {
+    list: () => Promise<{ connections: TauriTavernLlmConnectionSummary[] }>;
+    load: (input: string | { connectionId: string } | { connection_id: string }) => Promise<{
+        connection: TauriTavernLlmConnectionDefinition | null;
+    }>;
+    save: (input: TauriTavernLlmConnectionDefinition | { connection: TauriTavernLlmConnectionDefinition }) => Promise<void>;
+    delete: (input: string | { connectionId: string } | { connection_id: string }) => Promise<void>;
 };
 
 type TauriTavernSkillFileKind = 'text' | 'binary';
@@ -310,7 +402,18 @@ type TauriTavernSkillInstallConflictStrategy = 'skip' | 'replace';
 
 type TauriTavernSkillInstallAction = 'installed' | 'replaced' | 'already_installed' | 'skipped';
 
+type TauriTavernSkillScope =
+    | { kind: 'global' }
+    | { kind: 'preset'; apiId: string; name: string }
+    | { kind: 'profile'; profileId: string }
+    | { kind: 'character'; characterId: string };
+
+type TauriTavernSkillScopeFilter =
+    | { kind: 'all' }
+    | TauriTavernSkillScope;
+
 type TauriTavernSkillIndexEntry = {
+    scope: TauriTavernSkillScope;
     name: string;
     description: string;
     displayName?: string;
@@ -359,6 +462,13 @@ type TauriTavernSkillImportInput =
         kind: 'archiveFile';
         path: string;
         source?: any;
+    }
+    | {
+        kind: 'archiveBase64';
+        fileName: string;
+        contentBase64: string;
+        sha256?: string;
+        source?: any;
     };
 
 type TauriTavernSkillFileRef = {
@@ -381,6 +491,7 @@ type TauriTavernSkillImportPreview = {
 };
 
 type TauriTavernSkillInstallResult = {
+    scope: TauriTavernSkillScope;
     name: string;
     action: TauriTavernSkillInstallAction;
     skill?: TauriTavernSkillIndexEntry;
@@ -391,7 +502,9 @@ type TauriTavernSkillReadResult = {
     path: string;
     content: string;
     chars: number;
+    words: number;
     totalChars: number;
+    totalWords: number;
     startChar: number;
     endChar: number;
     totalLines: number;
@@ -410,16 +523,22 @@ type TauriTavernSkillExportPayload = {
 };
 
 type TauriTavernSkillApi = {
-    list: () => Promise<TauriTavernSkillIndexEntry[]>;
-    listFiles: (options: { name: string }) => Promise<TauriTavernSkillFileRef[]>;
+    list: (options?: { scope?: TauriTavernSkillScopeFilter; filter?: TauriTavernSkillScopeFilter }) => Promise<TauriTavernSkillIndexEntry[]>;
+    listFiles: (options: { scope?: TauriTavernSkillScope; name: string }) => Promise<TauriTavernSkillFileRef[]>;
     pickImportArchive: () => Promise<TauriTavernSkillImportInput | null>;
     discardPickedImport: (input?: TauriTavernSkillImportInput | null) => Promise<void>;
-    previewImport: (input: TauriTavernSkillImportInput) => Promise<TauriTavernSkillImportPreview>;
+    downloadImport: (options: { url: string }) => Promise<TauriTavernSkillImportInput>;
+    previewImport: (options: {
+        input: TauriTavernSkillImportInput;
+        targetScope?: TauriTavernSkillScope;
+    }) => Promise<TauriTavernSkillImportPreview>;
     installImport: (request: {
         input: TauriTavernSkillImportInput;
+        targetScope?: TauriTavernSkillScope;
         conflictStrategy?: TauriTavernSkillInstallConflictStrategy;
     }) => Promise<TauriTavernSkillInstallResult>;
     readFile: (options: {
+        scope?: TauriTavernSkillScope;
         name: string;
         path: string;
         maxChars?: number;
@@ -427,10 +546,25 @@ type TauriTavernSkillApi = {
         lineCount?: number;
         startChar?: number;
     }) => Promise<TauriTavernSkillReadResult>;
-    export: (options: { name: string }) => Promise<TauriTavernSkillExportPayload>;
-    exportSkill: (options: { name: string }) => Promise<TauriTavernSkillExportPayload>;
-    delete: (options: { name: string }) => Promise<void>;
-    deleteSkill: (options: { name: string }) => Promise<void>;
+    writeFile: (options: {
+        scope?: TauriTavernSkillScope;
+        name: string;
+        path: string;
+        content: string;
+        expectedSha256?: string;
+    }) => Promise<TauriTavernSkillReadResult>;
+    export: (options: { scope?: TauriTavernSkillScope; name: string }) => Promise<TauriTavernSkillExportPayload>;
+    delete: (options: { scope?: TauriTavernSkillScope; name: string }) => Promise<void>;
+    move: (request: {
+        name: string;
+        fromScope: TauriTavernSkillScope;
+        toScope: TauriTavernSkillScope;
+        conflictStrategy?: TauriTavernSkillInstallConflictStrategy;
+    }) => Promise<TauriTavernSkillInstallResult>;
+    retargetScope: (request: {
+        fromScope: TauriTavernSkillScope;
+        toScope: TauriTavernSkillScope;
+    }) => Promise<any>;
 };
 
 type TauriTavernFrontendLogsApi = {
@@ -546,6 +680,7 @@ type TauriTavernLayoutApi = {
 type TauriTavernHostApi = {
     chat?: TauriTavernChatApi;
     agent?: TauriTavernAgentApi;
+    llmConnections?: TauriTavernLlmConnectionsApi;
     skill?: TauriTavernSkillApi;
     layout?: TauriTavernLayoutApi;
     dev?: TauriTavernDevApi;

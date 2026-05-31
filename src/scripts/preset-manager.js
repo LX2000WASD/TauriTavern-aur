@@ -6,6 +6,7 @@ import {
     eventSource,
     event_types,
     getRequestHeaders,
+    isConnectionValidationSuspended,
     koboldai_setting_names,
     koboldai_settings,
     main_api,
@@ -39,9 +40,21 @@ import {
     textgenerationwebui_preset_names,
     textgenerationwebui_presets,
 } from './textgen-settings.js';
+import { sanitizePortableAgentProfilePackage } from './tauritavern/agent/agent-profile-portable.js';
+import { retargetPresetSkillsAfterRename } from './tauritavern/agent/skill-scope-sync.js';
 import { download, ensurePlainObject, equalsIgnoreCaseAndAccents, getSanitizedFilename, parseJsonFile, waitUntilCondition } from './utils.js';
 
 const presetManagers = {};
+
+function buildPortablePresetForExport(preset) {
+    const exportPreset = structuredClone(preset);
+    const packageValue = exportPreset?.extensions?.tauritavern?.agentProfiles;
+    if (packageValue === undefined) {
+        return exportPreset;
+    }
+    exportPreset.extensions.tauritavern.agentProfiles = sanitizePortableAgentProfilePackage(packageValue);
+    return exportPreset;
+}
 
 /**
  * Automatically select a preset for current API based on character or group name.
@@ -508,6 +521,11 @@ class PresetManager {
         }
         try {
             await this.savePreset(newName);
+            await retargetPresetSkillsAfterRename({
+                apiId: this.apiId,
+                oldName,
+                newName,
+            });
             await this.deletePreset(oldName);
         } catch (error) {
             toastr.error(t`Check the server connection and reload the page to prevent data loss.`, t`Preset could not be renamed`);
@@ -911,7 +929,7 @@ class PresetManager {
  * @returns {Promise<string>} Selected or current preset name
  */
 async function presetCommandCallback(_, name) {
-    const shouldReconnect = online_status !== 'no_connection';
+    const shouldReconnect = online_status !== 'no_connection' && !isConnectionValidationSuspended();
     const presetManager = getPresetManager();
     const allPresets = presetManager.getAllPresets();
     const currentPreset = presetManager.getSelectedPresetName();
@@ -1097,7 +1115,8 @@ export async function initPresetManager() {
             preset.extensions = preset.extensions || {};
             preset.extensions.tauritavern = structuredClone(storedPreset.extensions.tauritavern);
         }
-        const data = JSON.stringify(preset, null, 4);
+        const exportPreset = buildPortablePresetForExport(preset);
+        const data = JSON.stringify(exportPreset, null, 4);
         download(data, `${name}.json`, 'application/json');
     });
 

@@ -7,8 +7,8 @@ export function normalizeAgentContextPolicy(value = {}) {
     const source = value || {};
     const initialChatHistoryMessages = Number(source.initialChatHistoryMessages ?? DEFAULT_AGENT_CONTEXT_POLICY.initialChatHistoryMessages);
 
-    if (!Number.isInteger(initialChatHistoryMessages) || initialChatHistoryMessages === 0) {
-        throw new Error('agent.context_history_invalid: initialChatHistoryMessages must be negative for full history or positive for a recent-message window');
+    if (!Number.isInteger(initialChatHistoryMessages)) {
+        throw new Error('agent.context_history_invalid: initialChatHistoryMessages must be negative for full history, zero for no initial history, or positive for a recent-message window');
     }
 
     return {
@@ -41,10 +41,25 @@ export async function loadAgentContextPolicy(profileId) {
 }
 
 export function applyInitialChatHistoryPolicy(coreChat, policy) {
+    if (!Array.isArray(coreChat)) {
+        throw new Error('agent.context_history_messages_invalid: messages must be an array');
+    }
+
     const resolved = normalizeAgentContextPolicy(policy);
     if (resolved.initialChatHistoryMessages < 0) {
         return coreChat;
     }
+    if (resolved.initialChatHistoryMessages === 0) {
+        return [];
+    }
 
-    return coreChat.slice(-resolved.initialChatHistoryMessages);
+    // SillyTavern's OpenAI PromptManager raw chat history is latest-first.
+    // Positive Agent windows therefore keep the front of the array.
+    return coreChat.slice(0, resolved.initialChatHistoryMessages);
+}
+
+export function materializeInitialChatHistoryMessages(coreChat, policy) {
+    // PromptManager assembly mutates history while injecting prompts and
+    // reversing into provider order; frozen Agent input must stay reusable.
+    return structuredClone(applyInitialChatHistoryPolicy(coreChat, policy));
 }

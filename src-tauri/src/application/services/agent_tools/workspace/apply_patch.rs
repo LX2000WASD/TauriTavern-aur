@@ -1,17 +1,30 @@
-use serde_json::json;
+use serde::Serialize;
 
 use super::args::{
-    ensure_writable_workspace_path, object_args, optional_bool_arg, parse_workspace_path,
-    required_raw_string_arg, required_trimmed_string_arg, tool_error,
+    classify_workspace_io_error, ensure_writable_workspace_path, object_args, optional_bool_arg,
+    parse_workspace_path, required_raw_string_arg, required_trimmed_string_arg, tool_error,
 };
 use super::policy::workspace_access_policy;
 use crate::application::errors::ApplicationError;
-use crate::domain::errors::DomainError;
+use crate::domain::errors::{DomainError, WorkspaceWriteConflictKind};
 use crate::domain::models::agent::{AgentToolCall, AgentToolResult};
-use crate::domain::repositories::workspace_repository::WorkspaceRepository;
+use crate::domain::repositories::workspace_repository::{WorkspaceRepository, WorkspaceWriteGuard};
+use crate::domain::text_metrics::TextMetrics;
 
 use super::super::dispatcher::AgentToolEffect;
 use super::super::session::AgentToolSession;
+use super::super::structured::{TextMetricsPayload, structured_value};
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkspaceApplyPatchStructured<'a> {
+    path: &'a str,
+    #[serde(flatten)]
+    metrics: TextMetricsPayload,
+    old_sha256: &'a str,
+    sha256: &'a str,
+    replacements: usize,
+}
 
 pub(in crate::application::services::agent_tools) async fn apply_patch(
     workspace_repository: &dyn WorkspaceRepository,
@@ -87,7 +100,7 @@ pub(in crate::application::services::agent_tools) async fn apply_patch(
         return Ok((result, AgentToolEffect::None));
     }
     let path_key = path.as_str().to_string();
-    let Some(read_state) = session.read_state(&path_key) else {
+    let Some(read_state) = session.read_state(&path_key).cloned() else {
         return Ok((
             tool_error(
                 call,
@@ -97,12 +110,35 @@ pub(in crate::application::services::agent_tools) async fn apply_patch(
             AgentToolEffect::None,
         ));
     };
-    if !read_state.full_read {
+    if read_state.patch_requires_full_read() {
         return Ok((
             tool_error(
                 call,
                 "workspace.patch_requires_full_read",
-                "file must be fully read before applying a patch",
+                "a previous patch attempt for this file failed. Fully read the file with workspace_read_file before applying another patch.",
+            ),
+            AgentToolEffect::None,
+        ));
+    }
+    let patch_uses_partial_read = !read_state.full_read;
+    if patch_uses_partial_read && replace_all {
+        session.require_full_read_before_patch(&path_key);
+        return Ok((
+            tool_error(
+                call,
+                "workspace.patch_requires_full_read",
+                "replace_all can modify text outside the range you read. Fully read the file with workspace_read_file before using replace_all.",
+            ),
+            AgentToolEffect::None,
+        ));
+    }
+    if patch_uses_partial_read && !read_state.old_string_was_observed(old_string) {
+        session.require_full_read_before_patch(&path_key);
+        return Ok((
+            tool_error(
+                call,
+                "workspace.patch_requires_full_read",
+                "old_string was not in the text you have read for this file. Fully read the file with workspace_read_file before retrying the patch.",
             ),
             AgentToolEffect::None,
         ));
@@ -110,23 +146,24 @@ pub(in crate::application::services::agent_tools) async fn apply_patch(
 
     let file = match workspace_repository.read_text(run_id, &path).await {
         Ok(file) => file,
-        Err(DomainError::NotFound(message)) => {
-            return Ok((
-                tool_error(call, "workspace.file_not_found", &message),
-                AgentToolEffect::None,
-            ));
-        }
-        Err(error) => return Err(error.into()),
+        Err(error) => match classify_workspace_io_error(call, error) {
+            Ok(result) => return Ok((result, AgentToolEffect::None)),
+            Err(error) => return Err(error.into()),
+        },
     };
     if file.sha256 != read_state.sha256 {
+        if patch_uses_partial_read {
+            session.require_full_read_before_patch(&path_key);
+        }
         return Ok((
             tool_error(
                 call,
                 "workspace.patch_stale_file",
-                &format!(
-                    "file changed since last full read: previous sha256 {}, current sha256 {}",
-                    read_state.sha256, file.sha256
-                ),
+                if patch_uses_partial_read {
+                    "file changed since your last read. Fully read the file with workspace_read_file before patching it."
+                } else {
+                    "file changed since your last full read. Read the file again before patching it."
+                },
             ),
             AgentToolEffect::None,
         ));
@@ -134,23 +171,31 @@ pub(in crate::application::services::agent_tools) async fn apply_patch(
 
     let matches = file.text.matches(old_string).count();
     if matches == 0 {
+        if patch_uses_partial_read {
+            session.require_full_read_before_patch(&path_key);
+        }
         return Ok((
             tool_error(
                 call,
                 "workspace.patch_old_string_not_found",
-                "old_string was not found in the file",
+                if patch_uses_partial_read {
+                    "old_string was not found in the file. Fully read the file with workspace_read_file before retrying the patch."
+                } else {
+                    "old_string was not found in the file"
+                },
             ),
             AgentToolEffect::None,
         ));
     }
     if matches > 1 && !replace_all {
+        if patch_uses_partial_read {
+            session.require_full_read_before_patch(&path_key);
+        }
         return Ok((
             tool_error(
                 call,
                 "workspace.patch_old_string_not_unique",
-                &format!(
-                    "old_string matched {matches} times; provide more context or set replace_all=true"
-                ),
+                &patch_not_unique_message(matches, patch_uses_partial_read),
             ),
             AgentToolEffect::None,
         ));
@@ -162,25 +207,53 @@ pub(in crate::application::services::agent_tools) async fn apply_patch(
         file.text.replacen(old_string, new_string, 1)
     };
     let old_sha256 = file.sha256.clone();
-    let file = workspace_repository
-        .write_text(run_id, &path, &updated)
-        .await?;
-    session.remember_file(&file, true);
+    let file = match workspace_repository
+        .write_text_guarded(
+            run_id,
+            &path,
+            &updated,
+            WorkspaceWriteGuard::MustMatchSha256(old_sha256.clone()),
+        )
+        .await
+    {
+        Ok(file) => file,
+        Err(DomainError::WorkspaceWriteConflict { kind, .. }) => {
+            if patch_uses_partial_read {
+                session.require_full_read_before_patch(&path_key);
+            }
+            return Ok((
+                patch_conflict_error(call, kind, patch_uses_partial_read),
+                AgentToolEffect::None,
+            ));
+        }
+        Err(error) => match classify_workspace_io_error(call, error) {
+            Ok(result) => return Ok((result, AgentToolEffect::None)),
+            Err(error) => return Err(error.into()),
+        },
+    };
+    if patch_uses_partial_read {
+        session.remember_partial_patch(&file, old_string, new_string);
+    } else {
+        session.remember_file(&file, true);
+    }
+    let metrics = TextMetrics::from_text(&file.text);
 
     let result = AgentToolResult {
         call_id: call.id.clone(),
         name: call.name.clone(),
         content: format!(
-            "Patched {} with {} replacement(s).",
+            "Patched {} with {} replacement(s); file now has {} chars / {} words.",
             file.path.as_str(),
-            matches
+            matches,
+            metrics.chars,
+            metrics.words
         ),
-        structured: json!({
-            "path": file.path.as_str(),
-            "bytes": file.bytes,
-            "oldSha256": old_sha256,
-            "sha256": file.sha256.as_str(),
-            "replacements": matches,
+        structured: structured_value(WorkspaceApplyPatchStructured {
+            path: file.path.as_str(),
+            metrics: metrics.into(),
+            old_sha256: old_sha256.as_str(),
+            sha256: file.sha256.as_str(),
+            replacements: matches,
         }),
         is_error: false,
         error_code: None,
@@ -195,4 +268,43 @@ pub(in crate::application::services::agent_tools) async fn apply_patch(
             old_sha256,
         },
     ))
+}
+
+fn patch_not_unique_message(matches: usize, require_full_read: bool) -> String {
+    if require_full_read {
+        format!(
+            "old_string matched {matches} times in the file. Fully read the file with workspace_read_file before retrying with more context, or use replace_all after a full read."
+        )
+    } else {
+        format!("old_string matched {matches} times; provide more context or set replace_all=true")
+    }
+}
+
+fn patch_conflict_error(
+    call: &AgentToolCall,
+    kind: WorkspaceWriteConflictKind,
+    require_full_read: bool,
+) -> AgentToolResult {
+    let changed_message = if require_full_read {
+        "file changed before the patch could be written. Fully read the file with workspace_read_file before patching it."
+    } else {
+        "file changed before the patch could be written. Read the file again before patching it."
+    };
+    match kind {
+        WorkspaceWriteConflictKind::AlreadyExists { .. } => {
+            tool_error(call, "workspace.patch_stale_file", changed_message)
+        }
+        WorkspaceWriteConflictKind::Stale {
+            actual_sha256: Some(_),
+            ..
+        } => tool_error(call, "workspace.patch_stale_file", changed_message),
+        WorkspaceWriteConflictKind::Stale {
+            actual_sha256: None,
+            ..
+        } => tool_error(
+            call,
+            "workspace.patch_stale_file",
+            "file changed before the patch could be written and is no longer present. Read the parent directory before patching again.",
+        ),
+    }
 }

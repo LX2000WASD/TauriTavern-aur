@@ -7,6 +7,7 @@ use crate::domain::repositories::chat_completion_repository::{
 };
 
 use super::HttpChatCompletionRepository;
+use super::response_body::read_upstream_json_body;
 
 pub(super) async fn list_models(
     repository: &HttpChatCompletionRepository,
@@ -18,6 +19,7 @@ pub(super) async fn list_models(
     let request = client.get(url).header(ACCEPT, "application/json");
     let request = HttpChatCompletionRepository::apply_bearer_auth(request, &config.api_key);
     let request = HttpChatCompletionRepository::apply_extra_headers(request, &config.extra_headers);
+    let request = HttpChatCompletionRepository::apply_additional_headers(request, config);
 
     let response = request.send().await.map_err(|error| {
         HttpChatCompletionRepository::map_transport_error("Status request failed", error)
@@ -32,9 +34,7 @@ pub(super) async fn list_models(
         .await);
     }
 
-    let body = response.json::<Value>().await.map_err(|error| {
-        DomainError::InternalError(format!("Failed to parse models JSON: {error}"))
-    })?;
+    let body = read_upstream_json_body("Cohere", "list_models", response).await?;
 
     Ok(json!({ "data": normalize_models(&body) }))
 }
@@ -57,6 +57,7 @@ pub(super) async fn generate(
 
     let request = HttpChatCompletionRepository::apply_bearer_auth(request, &config.api_key);
     let request = HttpChatCompletionRepository::apply_extra_headers(request, &config.extra_headers);
+    let request = HttpChatCompletionRepository::apply_additional_headers(request, config);
 
     let response = request.send().await.map_err(|error| {
         HttpChatCompletionRepository::map_transport_error("Generation request failed", error)
@@ -71,9 +72,7 @@ pub(super) async fn generate(
         .await);
     }
 
-    response.json::<Value>().await.map_err(|error| {
-        DomainError::InternalError(format!("Failed to parse generation JSON: {error}"))
-    })
+    read_upstream_json_body("Cohere", "generate", response).await
 }
 
 pub(super) async fn generate_stream(
@@ -96,6 +95,7 @@ pub(super) async fn generate_stream(
 
     let request = HttpChatCompletionRepository::apply_bearer_auth(request, &config.api_key);
     let request = HttpChatCompletionRepository::apply_extra_headers(request, &config.extra_headers);
+    let request = HttpChatCompletionRepository::apply_additional_headers(request, config);
 
     let response = request.send().await.map_err(|error| {
         HttpChatCompletionRepository::map_transport_error("Generation request failed", error)

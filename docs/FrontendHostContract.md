@@ -154,6 +154,7 @@
   - 详细参考见：`docs/API/Agent.md`。
   - 当前已落地 Host ABI：`startRunFromLegacyGenerate()`、`startRunWithPromptSnapshot()`、`cancel()`、`readEvents()`、`readWorkspaceFile()`、`subscribe()`。
   - Chat commit 由模型调用 `workspace.commit` 触发；前端内部 host bridge 响应 `chat_commit_requested`，通过上游 `saveReply()` 写同一消息楼层，再调用 `resolve_agent_chat_commit`。
+  - `persistStateId` 只在 persistent state 已经落盘后写入 chat metadata；host bridge 响应 `persistent_state_metadata_update_requested` 后调用 `resolve_agent_persistent_state_metadata_update`。
   - `startRunFromLegacyGenerate()` 是当前兼容入口：使用 Legacy dryRun 生成 `promptSnapshot`，再进入 Rust-owned Agent loop。
   - `startRunWithPromptSnapshot()` 必须在调用 backend 前解析 `stableChatId`；`workspaceId` 由 `kind + stableChatId` 派生，`runId` 仍表示单次执行。
   - 不存在公共 `startRun()` alias；启动入口必须通过名称表达来源和职责。
@@ -165,9 +166,17 @@
   - `subscribe()` 当前是 polling wrapper，必须返回幂等 `unsubscribe`；底层 Tauri 事件名与 Rust command 名属于 Internal，不是第三方 Public Contract。
   - Agent Mode off 时，Legacy `Generate()`、`ToolManager`、`api.chat` 行为必须不变。
 
+- `api.llmConnections`：TauriTavern LLM Connection 管理 API。用于保存和读取 Agent Profile 可引用的 LLM 连接定义。
+  - 详细参考见：`docs/API/LlmConnections.md` 与 `docs/Agent/PromptAssembly.md`。
+  - 当前已落地 Host ABI：`list()`、`load()`、`save()`、`delete()`。
+  - Profile 只保存 `model.mode = "connectionRef"`、`connectionRef` 与 `modelId`，或保存分享/导入用的 `model.mode = "requiresConfiguration"`；不直接保存 Connection Manager 的 Model Target id。
+  - Connection Manager Model Target 可以作为 UI 输入来源，但转换成 LLM Connection 时必须保真；无法表达的字段必须显式报错，不得静默丢弃。
+  - Rust command 名与 repository/file layout 属于 Internal 实现细节，不是第三方 Public Contract。
+
 - `api.skill`：TauriTavern Agent Skill 管理 API。用于列出、预览导入、安装、读取和导出本地 Skill。
   - 详细参考见：`docs/API/Skill.md` 与 `docs/Agent/Skill.md`。
-  - 当前已落地 Host ABI：`list()`、`listFiles()`、`pickImportArchive()`、`discardPickedImport()`、`previewImport()`、`installImport()`、`readFile()`、`export()`、`exportSkill()`、`delete()`、`deleteSkill()`。
+  - 当前已落地 Host ABI：`list()`、`listFiles()`、`pickImportArchive()`、`discardPickedImport()`、`downloadImport()`、`previewImport()`、`installImport()`、`readFile()`、`writeFile()`、`move()`、`export()`、`delete()`。
+  - Skill scope 分为 `global` / `preset` / `profile` / `character`；未显式传 scope 的历史无归属 Skill 按 `global` 处理。
   - `api.skill` 是 UI / 扩展侧管理入口，不是 Agent run 内的工具入口；模型只能通过 Rust runtime 注册的 `skill.list` / `skill.search` / `skill.read` 消费已安装 Skill。
   - Preset / Character embedded skill 导入必须经过用户确认；同名不同 hash 必须显式 skip 或 replace，不自动改名。
   - Skill import/export 不触发上游 SillyTavern `GENERATION_*`、`TOOL_CALLS_*` 或 regex 事件。

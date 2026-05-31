@@ -1,9 +1,27 @@
 const RUN_FAILURE_PRESENTATIONS = Object.freeze({
     'model.tool_call_required': Object.freeze({
-        message: 'The model skipped the Agent tool flow and tried to answer directly. No chat message was committed. Try regenerating; if this keeps happening, reduce the context or use a model with stronger tool calling.',
+        message: 'The model skipped the Agent tool flow and tried to answer directly. No committed Agent chat output was kept. Try regenerating; if this keeps happening, reduce the context or use a model with stronger tool calling.',
         messageKey: 'agent.error.model_tool_call_required.message',
-        summary: 'The model skipped the Agent tool flow; no message was committed.',
+        summary: 'The model skipped the Agent tool flow; no Agent chat output was kept.',
         summaryKey: 'agent.error.model_tool_call_required.summary',
+    }),
+    'agent.tool_after_finish': Object.freeze({
+        message: 'The model requested more tools after workspace.finish, which breaks the Agent contract. No committed Agent chat output was kept. Try regenerating; if this persists, lower the temperature or pick a model that obeys workspace.finish.',
+        messageKey: 'agent.error.tool_after_finish.message',
+        summary: 'Model kept calling tools after workspace.finish; no Agent chat output was kept.',
+        summaryKey: 'agent.error.tool_after_finish.summary',
+    }),
+    'agent.max_tool_rounds_exceeded': Object.freeze({
+        message: 'The Agent loop exceeded the configured maximum tool rounds before calling workspace.finish. No committed Agent chat output was kept. Try regenerating with a tighter prompt, or raise the round budget in the profile.',
+        messageKey: 'agent.error.max_tool_rounds_exceeded.message',
+        summary: 'Tool round budget exhausted; no Agent chat output was kept.',
+        summaryKey: 'agent.error.max_tool_rounds_exceeded.summary',
+    }),
+    'agent.profile_model_requires_configuration': Object.freeze({
+        message: 'This Agent profile needs a local model selection before it can run. Open Agent System, choose a saved model target for the profile, then run it again.',
+        messageKey: 'agent.error.profile_model_requires_configuration.message',
+        summary: 'Agent profile needs a local model selection.',
+        summaryKey: 'agent.error.profile_model_requires_configuration.summary',
     }),
 });
 
@@ -13,6 +31,11 @@ export function presentAgentRunFailure(event) {
     const message = String(payload.message || '').trim();
     const technicalMessage = String(payload.technicalMessage || message || runFailed()).trim();
     const presentation = RUN_FAILURE_PRESENTATIONS[code];
+    const retryable = payload.retryable === true;
+    // Backend guarantees retryable=true implies userRetryable=true. If the
+    // backend omits userRetryable (older runtimes) fall back to retryable so
+    // we never block a manual retry that auto-retry would have allowed.
+    const userRetryable = payload.userRetryable === true || retryable;
 
     return {
         code,
@@ -23,12 +46,18 @@ export function presentAgentRunFailure(event) {
             ? translateAgentError(presentation.summary, presentation.summaryKey)
             : message || technicalMessage,
         technicalMessage,
-        retryable: payload.retryable === true,
+        retryable,
+        userRetryable,
     };
 }
 
 export function agentErrorMessage(error) {
-    return String(error?.userMessage || error?.message || error || runFailed());
+    const raw = String(error?.userMessage || error?.message || error || runFailed());
+    const code = structuredAgentErrorCode(raw);
+    const presentation = RUN_FAILURE_PRESENTATIONS[code];
+    return presentation
+        ? translateAgentError(presentation.message, presentation.messageKey)
+        : raw;
 }
 
 function runFailed() {
@@ -38,4 +67,17 @@ function runFailed() {
 function translateAgentError(message, key) {
     const translate = globalThis.SillyTavern?.getContext?.()?.translate;
     return typeof translate === 'function' ? translate(message, key) : message;
+}
+
+function structuredAgentErrorCode(message) {
+    const text = String(message || '').trim();
+    const separator = text.indexOf(':');
+    if (separator <= 0) {
+        return '';
+    }
+    const code = text.slice(0, separator).trim();
+    if (!/^[a-z0-9_.-]*\.[a-z0-9_.-]*$/.test(code)) {
+        return '';
+    }
+    return code;
 }

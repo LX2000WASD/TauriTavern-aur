@@ -1,14 +1,60 @@
-import { DEFAULT_PROFILE_ID, KNOWN_TOOLS, WORKSPACE_ROOTS } from './constants.js';
-import { confirmAction, errorText, prettyJson, requireAgentApi, requireSkillApi } from './host-api.js';
-import { translateAgentSystem as tr, translateSkillInstallAction } from './i18n.js';
+import { AGENT_DELEGATION_TOOLS, DEFAULT_PROFILE_ID, KNOWN_TOOLS, RUNTIME_ONLY_TOOLS, WORKSPACE_ROOTS } from './constants.js';
+import { confirmAction, errorText, prettyJson, requireAgentApi, requireSillyTavernContext } from './host-api.js';
+import { translateAgentSystem as tr } from './i18n.js';
+import {
+    findModelTargetForBinding,
+    listSavedModelTargets,
+    modelBindingFromTarget,
+    saveModelTargetAsLlmConnection,
+} from './model-target-connection.js';
 import { defaultProfile, normalizeProfileForSave, normalizeProfileId, profileForEdit } from './profile-model.js';
 import { loadSettings, patchSettings } from './settings-store.js';
-import { buildSkillFileTree } from './skill-file-tree.js';
-import { openSkillFileViewer } from './skill-file-viewer.js';
 import { downloadBlobWithRuntime } from '../../../file-export.js';
+import { AGENT_MODEL_REQUIRES_CONFIGURATION, sanitizePortableAgentProfile } from '../../../tauritavern/agent/agent-profile-portable.js';
+import { normalizeAgentSystemPrompt } from '../../../tauritavern/agent/agent-system-prompt.js';
 
-const SKILL_FILE_VIEW_MAX_CHARS = 80000;
 const PROFILE_EXPORT_CONTENT_TYPE = 'application/json';
+const CHAT_COMPLETION_PRESET_API_ID = 'openai';
+const PROFILE_TOOL_MATRIX_HIDDEN = new Set([
+    ...AGENT_DELEGATION_TOOLS,
+    ...RUNTIME_ONLY_TOOLS,
+]);
+
+const PROFILE_EDIT_MODES = Object.freeze([
+    { id: 'main', labelKey: 'mainAgent', icon: 'fa-compass-drafting' },
+    { id: 'subagent', labelKey: 'subAgent', icon: 'fa-people-arrows' },
+]);
+
+const PROFILE_SECTIONS = Object.freeze([
+    { id: 'identity', labelKey: 'identity', icon: 'fa-fingerprint', modes: ['main', 'subagent'] },
+    { id: 'binding', labelKey: 'presetAndModel', icon: 'fa-sliders', modes: ['main', 'subagent'] },
+    { id: 'main-delegation', labelKey: 'mainAgentControl', icon: 'fa-diagram-project', modes: ['main'] },
+    { id: 'subagent-access', labelKey: 'subAgentAccess', icon: 'fa-people-arrows', modes: ['subagent'] },
+    { id: 'run', labelKey: 'runPolicy', icon: 'fa-gauge-high', modes: ['main', 'subagent'] },
+    { id: 'context', labelKey: 'initialContext', icon: 'fa-layer-group', modes: ['main', 'subagent'] },
+    { id: 'prompt', labelKey: 'prompt', icon: 'fa-terminal', modes: ['main', 'subagent'] },
+    { id: 'tools', labelKey: 'capabilityMatrix', icon: 'fa-screwdriver-wrench', modes: ['main', 'subagent'] },
+    { id: 'skills', labelKey: 'skillAccess', icon: 'fa-book', modes: ['main', 'subagent'] },
+    { id: 'workspace', labelKey: 'workspaceAccess', icon: 'fa-folder-tree', modes: ['main', 'subagent'] },
+    { id: 'output', labelKey: 'outputArtifact', icon: 'fa-file-lines', modes: ['main'] },
+    { id: 'json', labelKey: 'advancedJson', icon: 'fa-code', modes: ['main', 'subagent'] },
+]);
+
+function isProfileEditMode(mode) {
+    return PROFILE_EDIT_MODES.some((item) => item.id === mode);
+}
+
+function firstProfileSectionIdForMode(mode) {
+    const section = PROFILE_SECTIONS.find((item) => item.modes.includes(mode));
+    if (!section) {
+        throw new Error(`Unsupported Agent profile edit mode: ${mode}`);
+    }
+    return section.id;
+}
+
+function preferredProfileEditMode(profile) {
+    return profile?.run?.directRunnable === false ? 'subagent' : 'main';
+}
 
 const TOOL_GROUPS = Object.freeze([
     {
@@ -41,6 +87,12 @@ const TOOL_GROUPS = Object.freeze([
         icon: 'fa-flag-checkered',
         tools: ['workspace.commit', 'workspace.finish'],
     },
+    {
+        id: 'other',
+        labelKey: 'otherTools',
+        icon: 'fa-dice',
+        tools: ['dice.roll'],
+    },
 ]);
 
 const WORKSPACE_ROOT_ICONS = Object.freeze({
@@ -51,76 +103,12 @@ const WORKSPACE_ROOT_ICONS = Object.freeze({
     persist: 'fa-database',
 });
 
-const SkillFileTreeNode = {
-    name: 'SkillFileTreeNode',
-    props: {
-        depth: {
-            type: Number,
-            required: true,
-        },
-        isFolderOpen: {
-            type: Function,
-            required: true,
-        },
-        node: {
-            type: Object,
-            required: true,
-        },
-    },
-    emits: ['toggle-folder', 'open-file'],
-    methods: {
-        rowPadding(depth) {
-            return `${8 + depth * 16}px`;
-        },
-        tr(key, params) {
-            return tr(key, params);
-        },
-    },
-    template: `
-        <li class="ttas-file-tree-item" :class="'ttas-file-tree-' + node.type">
-            <button
-                v-if="node.type === 'folder'"
-                type="button"
-                class="ttas-file-row"
-                :style="{ paddingLeft: rowPadding(depth) }"
-                :aria-expanded="isFolderOpen(node)"
-                @click="$emit('toggle-folder', node)"
-            >
-                <i class="fa-solid" :class="isFolderOpen(node) ? 'fa-folder-open' : 'fa-folder'"></i>
-                <span>{{ node.name }}</span>
-                <small>{{ node.children.length }}</small>
-            </button>
-            <button
-                v-else
-                type="button"
-                class="ttas-file-row"
-                :style="{ paddingLeft: rowPadding(depth) }"
-                @click="$emit('open-file', node)"
-            >
-                <i class="fa-solid" :class="node.file.kind === 'binary' ? 'fa-file' : 'fa-file-lines'"></i>
-                <span>{{ node.name }}</span>
-                <small>{{ tr('byteCount', { count: node.file.sizeBytes }) }}</small>
-            </button>
-            <ul v-if="node.type === 'folder' && isFolderOpen(node)" class="ttas-file-tree">
-                <SkillFileTreeNode
-                    v-for="child in node.children"
-                    :key="child.path"
-                    :node="child"
-                    :depth="depth + 1"
-                    :is-folder-open="isFolderOpen"
-                    @toggle-folder="$emit('toggle-folder', $event)"
-                    @open-file="$emit('open-file', $event)"
-                />
-            </ul>
-        </li>
-    `,
-};
+function normalizeResolvedAgentSystemPrompt(result) {
+    return normalizeAgentSystemPrompt(result?.agentSystemPrompt);
+}
 
 export function createAgentSystemPanelRoot({ requestClose }) {
     return {
-        components: {
-            SkillFileTreeNode,
-        },
         data() {
             return {
                 initialized: false,
@@ -129,34 +117,69 @@ export function createAgentSystemPanelRoot({ requestClose }) {
                 error: '',
                 settings: {},
                 profiles: [],
-                selectedProfileId: DEFAULT_PROFILE_ID,
+                editingProfileId: DEFAULT_PROFILE_ID,
+                // UI-only editor view. The saved profile role is owned by run/delegation policy.
+                profileEditMode: 'main',
+                activeProfileSectionId: firstProfileSectionIdForMode('main'),
+                // Remember direct-run presentation while converting profiles to/from SubAgent-only.
+                mainAgentPresentationByProfileId: {},
                 draft: profileForEdit(defaultProfile()),
                 draftJson: prettyJson(defaultProfile()),
-                skills: [],
-                selectedSkillName: '',
-                skillFiles: [],
-                skillFilesRequestId: 0,
-                loadingSkillFiles: false,
-                expandedSkillFolders: {},
-                skillImportInput: null,
-                skillImportConflictStrategy: 'skip',
-                skillImportPreview: null,
+                resolvedAgentSystemPrompt: '',
                 tabs: [
                     { id: 'profiles', labelKey: 'profiles', icon: 'fa-id-card-clip' },
-                    { id: 'skills', labelKey: 'skills', icon: 'fa-book-bookmark' },
                 ],
                 toolSpecs: [],
                 toolNames: [...KNOWN_TOOLS],
                 selectedToolName: KNOWN_TOOLS[0],
                 workspaceRoots: WORKSPACE_ROOTS,
+                presetOptions: [],
+                modelTargets: [],
             };
         },
         computed: {
             activeTab() {
                 return this.settings.activeTab;
             },
+            activeProfileId() {
+                return this.settings.activeProfileId || DEFAULT_PROFILE_ID;
+            },
+            activeProfileOptions() {
+                return this.profiles.filter((profile) => profile.directRunnable !== false);
+            },
             isBuiltinProfile() {
                 return this.draft.id === DEFAULT_PROFILE_ID;
+            },
+            profileEditModes() {
+                return PROFILE_EDIT_MODES;
+            },
+            visibleProfileSections() {
+                return PROFILE_SECTIONS.filter((section) => section.modes.includes(this.profileEditMode));
+            },
+            profileEditModeLabel() {
+                const mode = PROFILE_EDIT_MODES.find((item) => item.id === this.profileEditMode);
+                return mode ? tr(mode.labelKey) : tr('mainAgent');
+            },
+            isSubAgentPresentationLocked() {
+                return this.isSubAgentOnly;
+            },
+            isCallableAsSubAgent() {
+                return Boolean(this.draft?.delegation?.callable && this.draft?.delegation?.allowAsSubagent);
+            },
+            isSubAgentOnly() {
+                return this.draft?.run?.directRunnable === false;
+            },
+            agentSystemPromptEditorValue() {
+                if (this.isBuiltinProfile) {
+                    return this.resolvedAgentSystemPrompt;
+                }
+                return this.draft.instructions.agentSystemPrompt ?? '';
+            },
+            agentSystemPromptPlaceholder() {
+                if (this.isBuiltinProfile || String(this.draft.instructions.agentSystemPrompt || '').trim()) {
+                    return '';
+                }
+                return this.resolvedAgentSystemPrompt;
             },
             profileStats() {
                 const allowedTools = new Set(Array.isArray(this.draft?.tools?.allow) ? this.draft.tools.allow : []);
@@ -169,14 +192,29 @@ export function createAgentSystemPanelRoot({ requestClose }) {
                     : 0;
                 return [
                     {
+                        icon: 'fa-scroll',
+                        label: tr('preset'),
+                        value: this.presetSummaryLabel,
+                    },
+                    {
+                        icon: 'fa-microchip',
+                        label: tr('model'),
+                        value: this.modelSummaryLabel,
+                    },
+                    {
+                        icon: this.profileEditMode === 'subagent' ? 'fa-people-arrows' : 'fa-compass-drafting',
+                        label: tr('profileView'),
+                        value: this.profileEditModeLabel,
+                    },
+                    {
                         icon: 'fa-layer-group',
                         label: tr('presentation'),
                         value: tr(this.draft.run.presentation || 'foreground'),
                     },
                     {
-                        icon: 'fa-repeat',
-                        label: tr('maxRounds'),
-                        value: this.draft.tools.maxRounds,
+                        icon: 'fa-diagram-project',
+                        label: tr('agentCooperation'),
+                        value: this.delegationSummaryLabel,
                     },
                     {
                         icon: 'fa-screwdriver-wrench',
@@ -190,6 +228,54 @@ export function createAgentSystemPanelRoot({ requestClose }) {
                     },
                 ];
             },
+            presetSummaryLabel() {
+                const preset = this.draft?.preset || {};
+                if (preset.mode === 'ref') {
+                    return preset.ref?.name || tr('savedPreset');
+                }
+                if (preset.mode === 'none') {
+                    return tr('none');
+                }
+                return tr('currentPromptPreset');
+            },
+            delegationSummaryLabel() {
+                const delegation = this.draft?.delegation || {};
+                if (this.profileEditMode === 'subagent') {
+                    return delegation.callable && delegation.allowAsSubagent ? tr('callableSubAgent') : tr('notCallable');
+                }
+                return delegation.canDelegate ? tr('canDelegate') : tr('delegationOff');
+            },
+            availablePresetOptions() {
+                const names = [...this.presetOptions];
+                const selected = this.draft?.preset?.mode === 'ref' ? String(this.draft.preset.ref?.name || '').trim() : '';
+                if (selected && !names.includes(selected)) {
+                    names.push(selected);
+                }
+                return names;
+            },
+            modelSummaryLabel() {
+                const model = this.draft?.model || {};
+                if (model.mode === AGENT_MODEL_REQUIRES_CONFIGURATION) {
+                    return tr('modelRequiresConfiguration');
+                }
+                if (model.mode !== 'connectionRef') {
+                    return tr('currentChatModel');
+                }
+                const target = this.selectedModelTarget;
+                if (target) {
+                    return target.name || target.model;
+                }
+                return model.modelId || model.connectionRef || tr('savedModel');
+            },
+            selectedModelTarget() {
+                return findModelTargetForBinding(this.modelTargets, this.draft?.model);
+            },
+            selectedModelTargetId() {
+                return this.selectedModelTarget?.id || '';
+            },
+            hasExternalModelBinding() {
+                return this.draft?.model?.mode === 'connectionRef' && !this.selectedModelTarget;
+            },
             toolGroupsWithTools() {
                 const groupedTools = new Set();
                 const groups = TOOL_GROUPS
@@ -202,7 +288,7 @@ export function createAgentSystemPanelRoot({ requestClose }) {
                 const extraTools = this.toolNames.filter((tool) => !groupedTools.has(tool));
                 if (extraTools.length > 0) {
                     groups.push({
-                        id: 'other',
+                        id: 'extra',
                         labelKey: 'otherTools',
                         icon: 'fa-ellipsis',
                         tools: extraTools,
@@ -232,63 +318,6 @@ export function createAgentSystemPanelRoot({ requestClose }) {
                     description: String(schema?.description || ''),
                 }));
             },
-            selectedSkill() {
-                return this.skills.find((skill) => skill.name === this.selectedSkillName) || null;
-            },
-            selectedSkillTags() {
-                if (!this.selectedSkill) {
-                    return [];
-                }
-                const tags = [
-                    tr('fileCount', { count: this.selectedSkill.fileCount }),
-                    tr('byteCount', { count: this.selectedSkill.totalBytes }),
-                ];
-                if (this.selectedSkill.version) {
-                    tags.push(this.selectedSkill.version);
-                }
-                if (this.selectedSkill.sourceKind) {
-                    tags.push(this.selectedSkill.sourceKind);
-                }
-                if (this.selectedSkill.hasScripts) {
-                    tags.push(tr('scriptsIncluded'));
-                }
-                if (this.selectedSkill.hasBinary) {
-                    tags.push(tr('binaryFiles'));
-                }
-                return tags;
-            },
-            selectedSkillFileTree() {
-                if (!this.selectedSkill) {
-                    return [];
-                }
-
-                return buildSkillFileTree(this.skillFiles);
-            },
-            skillImportPreviewSkill() {
-                return this.skillImportPreview?.skill || null;
-            },
-            skillImportPath() {
-                return this.skillImportInput?.path || '';
-            },
-            skillImportHasConflict() {
-                return this.skillImportPreview?.conflict?.kind === 'different';
-            },
-            skillImportConflictText() {
-                const kind = this.skillImportPreview?.conflict?.kind;
-                if (kind === 'new') {
-                    return tr('conflictNew');
-                }
-                if (kind === 'same') {
-                    return tr('conflictSame');
-                }
-                if (kind === 'different') {
-                    return tr('conflictDifferent');
-                }
-                return '';
-            },
-            skillImportWarnings() {
-                return Array.isArray(this.skillImportPreview?.warnings) ? this.skillImportPreview.warnings : [];
-            },
         },
         async mounted() {
             await this.initialize();
@@ -301,9 +330,15 @@ export function createAgentSystemPanelRoot({ requestClose }) {
                     if (!this.tabs.some((tab) => tab.id === this.settings.activeTab)) {
                         this.settings = await patchSettings(this.settings, { activeTab: 'profiles' });
                     }
-                    await Promise.all([this.refreshToolSpecs(), this.refreshProfiles(), this.refreshSkills()]);
-                    this.selectedProfileId = this.settings.selectedProfileId || DEFAULT_PROFILE_ID;
-                    await this.selectProfile(this.selectedProfileId);
+                    await Promise.all([
+                        this.refreshToolSpecs(),
+                        this.refreshProfiles(),
+                        this.refreshPresetOptions(),
+                        this.refreshModelTargets(),
+                    ]);
+                    await this.normalizeProfileSelections();
+                    this.editingProfileId = this.settings.editingProfileId || DEFAULT_PROFILE_ID;
+                    await this.selectProfile(this.editingProfileId, { persistEditing: false });
                     this.initialized = true;
                 } catch (error) {
                     this.reportError(error);
@@ -312,14 +347,8 @@ export function createAgentSystemPanelRoot({ requestClose }) {
                     this.loading = false;
                 }
             },
-            async closePanel() {
-                try {
-                    await this.clearSkillImportDraft();
-                    requestClose();
-                } catch (error) {
-                    this.reportError(error);
-                    throw error;
-                }
+            closePanel() {
+                requestClose();
             },
             tr(key, params) {
                 return tr(key, params);
@@ -327,20 +356,94 @@ export function createAgentSystemPanelRoot({ requestClose }) {
             async saveSettingsPatch(patch) {
                 this.settings = await patchSettings(this.settings, patch);
             },
+            profileExists(profileId) {
+                return this.profiles.some((profile) => profile.id === profileId);
+            },
+            profileIsDirectRunnable(profileId) {
+                const profile = this.profiles.find((item) => item.id === profileId);
+                return Boolean(profile && profile.directRunnable !== false);
+            },
+            async normalizeProfileSelections() {
+                const activeProfileId = String(this.settings.activeProfileId || DEFAULT_PROFILE_ID).trim() || DEFAULT_PROFILE_ID;
+                const editingProfileId = String(this.settings.editingProfileId || activeProfileId).trim() || activeProfileId;
+                const patch = {};
+                const activeProfileNeedsReset = !this.profileIsDirectRunnable(activeProfileId);
+                if (activeProfileNeedsReset) {
+                    patch.activeProfileId = DEFAULT_PROFILE_ID;
+                }
+                if (!this.profileExists(editingProfileId)) {
+                    patch.editingProfileId = DEFAULT_PROFILE_ID;
+                }
+                if (Object.keys(patch).length > 0) {
+                    await this.saveSettingsPatch(patch);
+                }
+                if (activeProfileNeedsReset && activeProfileId !== DEFAULT_PROFILE_ID) {
+                    this.warn(tr('activeProfileResetToDefault'));
+                }
+            },
+            async setActiveProfile(profileId) {
+                const id = String(profileId || '').trim();
+                if (!this.profileExists(id)) {
+                    throw new Error(tr('agentProfileNotFound', { id }));
+                }
+                if (!this.profileIsDirectRunnable(id)) {
+                    throw new Error(tr('agentProfileNotDirectRunnable', { id }));
+                }
+                await this.saveSettingsPatch({ activeProfileId: id });
+            },
             async setTab(tab) {
                 await this.saveSettingsPatch({ activeTab: tab });
             },
-            async setDefaultProfile(profileId) {
-                this.selectedProfileId = profileId;
-                await this.saveSettingsPatch({ selectedProfileId: profileId });
-                await this.selectProfile(profileId);
+            setProfileEditMode(mode) {
+                if (!isProfileEditMode(mode)) {
+                    throw new Error(`Unsupported Agent profile edit mode: ${mode}`);
+                }
+                this.profileEditMode = mode;
+                this.resetActiveProfileSection();
+            },
+            syncProfileEditModeToDraft() {
+                this.profileEditMode = preferredProfileEditMode(this.draft);
+                this.resetActiveProfileSection();
+            },
+            resetActiveProfileSection() {
+                this.activeProfileSectionId = firstProfileSectionIdForMode(this.profileEditMode);
+            },
+            profilePresentationMemoryKey() {
+                return String(this.draft?.id || this.editingProfileId || DEFAULT_PROFILE_ID).trim() || DEFAULT_PROFILE_ID;
+            },
+            rememberMainAgentPresentation() {
+                this.mainAgentPresentationByProfileId[this.profilePresentationMemoryKey()] = this.draft.run.presentation || 'foreground';
+            },
+            seedMainAgentPresentation() {
+                this.rememberMainAgentPresentation();
+            },
+            restoreMainAgentPresentation() {
+                this.draft.run.presentation = this.mainAgentPresentationByProfileId[this.profilePresentationMemoryKey()] || 'foreground';
+            },
+            applySubAgentOnlyRunPolicy() {
+                if (!this.isCallableAsSubAgent) {
+                    throw new Error('SubAgent-only run policy requires callable SubAgent delegation.');
+                }
+                if (!Object.prototype.hasOwnProperty.call(this.mainAgentPresentationByProfileId, this.profilePresentationMemoryKey())) {
+                    this.seedMainAgentPresentation();
+                }
+                // Callable SubAgent profiles enter through TaskReturnRequired child invocations, not direct foreground chat runs.
+                this.draft.run.directRunnable = false;
+                this.draft.run.presentation = 'background';
+            },
+            scrollToProfileSection(sectionId) {
+                if (!this.visibleProfileSections.some((section) => section.id === sectionId)) {
+                    throw new Error(`Unknown Agent profile section: ${sectionId}`);
+                }
+                this.activeProfileSectionId = sectionId;
+                this.$nextTick(() => {
+                    const section = this.$el?.querySelector?.(`[data-ttas-profile-section="${sectionId}"]`);
+                    section?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+                });
             },
             async refreshProfiles() {
                 const result = await requireAgentApi().profiles.list();
                 this.profiles = Array.isArray(result?.profiles) ? result.profiles : [];
-                if (!this.profiles.some((profile) => profile.id === this.settings.selectedProfileId)) {
-                    this.settings.selectedProfileId = DEFAULT_PROFILE_ID;
-                }
             },
             async refreshToolSpecs() {
                 const api = requireAgentApi().tools;
@@ -349,19 +452,45 @@ export function createAgentSystemPanelRoot({ requestClose }) {
                 }
                 const result = await api.list();
                 this.toolSpecs = result.tools;
-                this.toolNames = this.toolSpecs.map((tool) => tool.name);
+                this.toolNames = this.toolSpecs
+                    .map((tool) => tool.name)
+                    .filter((tool) => !PROFILE_TOOL_MATRIX_HIDDEN.has(tool));
                 if (!this.toolNames.includes(this.selectedToolName)) {
                     this.selectedToolName = this.toolNames[0];
                 }
             },
-            async selectProfile(profileId) {
+            async refreshPresetOptions() {
+                const manager = requireSillyTavernContext().getPresetManager?.(CHAT_COMPLETION_PRESET_API_ID);
+                if (!manager) {
+                    throw new Error(tr('presetManagerUnavailable'));
+                }
+                this.presetOptions = manager
+                    .getAllPresets()
+                    .map((name) => String(name || '').trim())
+                    .filter((name) => name && manager.findPreset(name) !== 'gui')
+                    .sort((a, b) => a.localeCompare(b));
+            },
+            async refreshModelTargets() {
+                this.modelTargets = listSavedModelTargets();
+            },
+            async selectProfile(profileId, options = {}) {
                 const id = profileId || DEFAULT_PROFILE_ID;
-                const result = await requireAgentApi().profiles.load({ profileId: id });
+                const profilesApi = requireAgentApi().profiles;
+                const [result, promptResult] = await Promise.all([
+                    profilesApi.load({ profileId: id }),
+                    profilesApi.resolveSystemPrompt({ profileId: id }),
+                ]);
                 if (!result?.profile) {
                     throw new Error(tr('agentProfileNotFound', { id }));
                 }
-                this.selectedProfileId = id;
+                this.editingProfileId = id;
+                if (options.persistEditing !== false) {
+                    await this.saveSettingsPatch({ editingProfileId: id });
+                }
                 this.draft = profileForEdit(result.profile);
+                this.seedMainAgentPresentation();
+                this.syncProfileEditModeToDraft();
+                this.resolvedAgentSystemPrompt = normalizeResolvedAgentSystemPrompt(promptResult);
                 this.refreshDraftJson();
             },
             refreshDraftJson() {
@@ -370,12 +499,18 @@ export function createAgentSystemPanelRoot({ requestClose }) {
             applyDraftJson() {
                 const parsed = JSON.parse(this.draftJson);
                 this.draft = profileForEdit(parsed);
-                this.selectedProfileId = parsed.id;
+                this.editingProfileId = parsed.id;
+                this.seedMainAgentPresentation();
+                this.syncProfileEditModeToDraft();
+                this.resolvedAgentSystemPrompt = '';
             },
             newProfile() {
                 const id = this.nextProfileId('agent-profile');
-                this.selectedProfileId = id;
+                this.editingProfileId = id;
                 this.draft = profileForEdit(defaultProfile(id));
+                this.seedMainAgentPresentation();
+                this.syncProfileEditModeToDraft();
+                this.resolvedAgentSystemPrompt = '';
                 this.refreshDraftJson();
             },
             copyProfile() {
@@ -383,9 +518,176 @@ export function createAgentSystemPanelRoot({ requestClose }) {
                 const copy = normalizeProfileForSave(this.draft);
                 copy.id = id;
                 copy.displayName = tr('copyDisplayName', { name: copy.displayName });
-                this.selectedProfileId = id;
+                this.editingProfileId = id;
                 this.draft = profileForEdit(copy);
+                this.seedMainAgentPresentation();
+                this.syncProfileEditModeToDraft();
+                this.resolvedAgentSystemPrompt = '';
                 this.refreshDraftJson();
+            },
+            setAgentSystemPromptDraft(event) {
+                if (this.isBuiltinProfile) {
+                    return;
+                }
+                this.draft.instructions.agentSystemPrompt = event.target.value;
+            },
+            setPresetMode(mode) {
+                if (this.isBuiltinProfile) {
+                    return;
+                }
+                if (mode === 'currentPromptSnapshot') {
+                    this.draft.preset = {
+                        mode: 'currentPromptSnapshot',
+                        required: false,
+                    };
+                    return;
+                }
+                if (mode === 'none') {
+                    this.draft.preset = {
+                        mode: 'none',
+                        required: false,
+                    };
+                    return;
+                }
+                if (mode !== 'ref') {
+                    throw new Error(`Unsupported preset mode: ${mode}`);
+                }
+
+                const name = String(this.draft.preset?.ref?.name || this.presetOptions[0] || '').trim();
+                this.draft.preset = {
+                    mode: 'ref',
+                    ref: {
+                        apiId: CHAT_COMPLETION_PRESET_API_ID,
+                        name,
+                    },
+                    required: true,
+                };
+            },
+            setPresetName(name) {
+                if (this.isBuiltinProfile) {
+                    return;
+                }
+                this.draft.preset = {
+                    mode: 'ref',
+                    ref: {
+                        apiId: CHAT_COMPLETION_PRESET_API_ID,
+                        name: String(name || '').trim(),
+                    },
+                    required: true,
+                };
+            },
+            setModelMode(mode) {
+                if (this.isBuiltinProfile) {
+                    return;
+                }
+                if (mode === 'currentPromptSnapshot') {
+                    this.draft.model = {
+                        mode: 'currentPromptSnapshot',
+                    };
+                    return;
+                }
+                if (mode === AGENT_MODEL_REQUIRES_CONFIGURATION) {
+                    this.draft.model = {
+                        mode: AGENT_MODEL_REQUIRES_CONFIGURATION,
+                    };
+                    return;
+                }
+                if (mode !== 'connectionRef') {
+                    throw new Error(`Unsupported model mode: ${mode}`);
+                }
+                if (this.draft.model?.mode === 'connectionRef') {
+                    return;
+                }
+                const target = this.modelTargets[0];
+                if (!target) {
+                    throw new Error(tr('noSavedModelTargets'));
+                }
+                this.draft.model = modelBindingFromTarget(target);
+            },
+            setModelTarget(targetId) {
+                if (this.isBuiltinProfile) {
+                    return;
+                }
+                const target = this.modelTargets.find((item) => item.id === targetId);
+                if (!target) {
+                    throw new Error(tr('savedModelTargetNotFound', { id: targetId }));
+                }
+                this.draft.model = modelBindingFromTarget(target);
+            },
+            modelTargetBadges(target) {
+                const badges = [
+                    String(target.api || '').trim(),
+                    String(target['custom-api-format'] || '').trim(),
+                    String(target.model || '').trim(),
+                ].filter(Boolean);
+                if (target['api-url']) {
+                    badges.push(String(target['api-url']).trim());
+                }
+                return badges;
+            },
+            setCanDelegate(enabled) {
+                if (this.isBuiltinProfile) {
+                    return;
+                }
+                this.draft.delegation.canDelegate = Boolean(enabled);
+                this.syncDelegationTools();
+            },
+            setRunPresentation(presentation) {
+                if (this.isBuiltinProfile) {
+                    return;
+                }
+                if (this.isSubAgentPresentationLocked) {
+                    throw new Error('SubAgent-only profiles are locked to background presentation.');
+                }
+                if (presentation !== 'foreground' && presentation !== 'background') {
+                    throw new Error(`Unsupported Agent run presentation: ${presentation}`);
+                }
+                this.draft.run.presentation = presentation;
+                this.rememberMainAgentPresentation();
+            },
+            setCallableAsSubAgent(enabled) {
+                if (this.isBuiltinProfile) {
+                    return;
+                }
+                const isEnabled = Boolean(enabled);
+                this.draft.delegation.allowAsSubagent = isEnabled;
+                this.draft.delegation.callable = isEnabled || Boolean(this.draft.delegation.allowAsHandoffTarget);
+                if (isEnabled) {
+                    this.applySubAgentOnlyRunPolicy();
+                    this.syncProfileEditModeToDraft();
+                    return;
+                }
+                if (this.isSubAgentOnly) {
+                    this.draft.run.directRunnable = true;
+                    this.restoreMainAgentPresentation();
+                }
+                this.syncProfileEditModeToDraft();
+            },
+            syncDelegationTools() {
+                const allow = new Set(Array.isArray(this.draft?.tools?.allow) ? this.draft.tools.allow : []);
+                if (this.draft.delegation.canDelegate) {
+                    for (const tool of AGENT_DELEGATION_TOOLS) {
+                        allow.add(tool);
+                    }
+                } else {
+                    allow.delete('agent.delegate');
+                    allow.delete('agent.await');
+                    if (!this.draft.delegation.canHandoff) {
+                        allow.delete('agent.list');
+                    }
+                }
+                const allToolNames = this.toolSpecs.map((tool) => tool.name);
+                this.draft.tools.allow = [
+                    ...allToolNames.filter((tool) => allow.has(tool)),
+                    ...[...allow].filter((tool) => !allToolNames.includes(tool)),
+                ].filter((tool) => !RUNTIME_ONLY_TOOLS.includes(tool));
+            },
+            async persistProfileModelBinding(profile) {
+                const target = findModelTargetForBinding(this.modelTargets, profile.model);
+                if (!target) {
+                    return;
+                }
+                await saveModelTargetAsLlmConnection(target);
             },
             nextProfileId(base) {
                 const normalized = normalizeProfileId(base) || 'agent-profile';
@@ -527,7 +829,12 @@ export function createAgentSystemPanelRoot({ requestClose }) {
                     }
                     allow.delete(toolName);
                 }
-                this.draft.tools.allow = this.toolNames.filter((tool) => allow.has(tool));
+                const hiddenAllowed = this.draft.tools.allow
+                    .filter((tool) => PROFILE_TOOL_MATRIX_HIDDEN.has(tool) && !RUNTIME_ONLY_TOOLS.includes(tool));
+                this.draft.tools.allow = [
+                    ...hiddenAllowed,
+                    ...this.toolNames.filter((tool) => allow.has(tool)),
+                ];
             },
             workspaceRootIcon(root) {
                 return WORKSPACE_ROOT_ICONS[root] || 'fa-folder';
@@ -539,11 +846,19 @@ export function createAgentSystemPanelRoot({ requestClose }) {
                 this.saving = true;
                 try {
                     const profile = normalizeProfileForSave(this.draft);
+                    const wasActiveProfile = this.activeProfileId === profile.id;
+                    await this.persistProfileModelBinding(profile);
                     await requireAgentApi().profiles.save({ profile });
                     await this.refreshProfiles();
-                    await this.setDefaultProfile(profile.id);
-                    this.draft = profileForEdit(profile);
-                    this.refreshDraftJson();
+                    const settingsPatch = { editingProfileId: profile.id };
+                    if (profile.run.directRunnable === false && wasActiveProfile) {
+                        settingsPatch.activeProfileId = DEFAULT_PROFILE_ID;
+                    }
+                    await this.saveSettingsPatch(settingsPatch);
+                    await this.selectProfile(profile.id, { persistEditing: false });
+                    if (settingsPatch.activeProfileId) {
+                        this.warn(tr('activeProfileResetToDefault'));
+                    }
                     this.toast(tr('agentProfileSaved'));
                 } catch (error) {
                     this.reportError(error);
@@ -556,7 +871,7 @@ export function createAgentSystemPanelRoot({ requestClose }) {
                 return prettyJson(normalizeProfileForSave(this.draft)) !== prettyJson(savedProfile);
             },
             async exportSelectedProfile() {
-                const profileId = this.selectedProfileId || DEFAULT_PROFILE_ID;
+                const profileId = this.editingProfileId || DEFAULT_PROFILE_ID;
                 const result = await requireAgentApi().profiles.load({ profileId });
                 const profile = result?.profile;
                 if (!profile) {
@@ -566,7 +881,8 @@ export function createAgentSystemPanelRoot({ requestClose }) {
                     throw new Error(tr('agentProfileExportSaveFirst'));
                 }
 
-                const blob = new Blob([`${prettyJson(profile)}\n`], { type: PROFILE_EXPORT_CONTENT_TYPE });
+                const portableProfile = sanitizePortableAgentProfile(profile);
+                const blob = new Blob([`${prettyJson(portableProfile)}\n`], { type: PROFILE_EXPORT_CONTENT_TYPE });
                 const downloadResult = await downloadBlobWithRuntime(blob, `${profile.id}.agent-profile.json`, {
                     fallbackName: 'agent-profile.json',
                 });
@@ -584,175 +900,12 @@ export function createAgentSystemPanelRoot({ requestClose }) {
                 }
                 await requireAgentApi().profiles.delete({ profileId: id });
                 await this.refreshProfiles();
-                await this.setDefaultProfile(DEFAULT_PROFILE_ID);
+                await this.saveSettingsPatch({
+                    editingProfileId: DEFAULT_PROFILE_ID,
+                    ...(this.activeProfileId === id ? { activeProfileId: DEFAULT_PROFILE_ID } : {}),
+                });
+                await this.selectProfile(DEFAULT_PROFILE_ID, { persistEditing: false });
                 this.toast(tr('deletedProfile', { id }));
-            },
-            async refreshSkills() {
-                this.skills = await requireSkillApi().list();
-                if (this.skills.length === 0) {
-                    this.selectedSkillName = '';
-                    this.skillFiles = [];
-                    this.skillFilesRequestId += 1;
-                    this.loadingSkillFiles = false;
-                    this.expandedSkillFolders = {};
-                    return;
-                }
-                if (!this.skills.some((skill) => skill.name === this.selectedSkillName)) {
-                    this.selectedSkillName = this.skills[0].name;
-                    this.expandedSkillFolders = {};
-                }
-                await this.loadSelectedSkillFiles();
-            },
-            async selectSkill(skillName) {
-                if (!skillName || skillName === this.selectedSkillName) {
-                    return;
-                }
-                this.selectedSkillName = skillName;
-                this.expandedSkillFolders = {};
-                await this.loadSelectedSkillFiles();
-            },
-            async loadSelectedSkillFiles() {
-                const skillName = this.selectedSkillName;
-                const requestId = ++this.skillFilesRequestId;
-                if (!skillName) {
-                    this.skillFiles = [];
-                    this.loadingSkillFiles = false;
-                    return;
-                }
-                this.skillFiles = [];
-                this.loadingSkillFiles = true;
-                try {
-                    const files = await requireSkillApi().listFiles({ name: skillName });
-                    if (requestId !== this.skillFilesRequestId || skillName !== this.selectedSkillName) {
-                        return;
-                    }
-                    this.skillFiles = files;
-                } catch (error) {
-                    if (requestId !== this.skillFilesRequestId || skillName !== this.selectedSkillName) {
-                        return;
-                    }
-                    this.reportError(error);
-                    throw error;
-                } finally {
-                    if (requestId === this.skillFilesRequestId && skillName === this.selectedSkillName) {
-                        this.loadingSkillFiles = false;
-                    }
-                }
-            },
-            folderKey(node) {
-                return `${this.selectedSkillName}:${node.path}`;
-            },
-            isFolderOpen(node) {
-                return this.expandedSkillFolders[this.folderKey(node)] === true;
-            },
-            toggleSkillFolder(node) {
-                const key = this.folderKey(node);
-                this.expandedSkillFolders = {
-                    ...this.expandedSkillFolders,
-                    [key]: !this.expandedSkillFolders[key],
-                };
-            },
-            async openSkillFile(node) {
-                if (!this.selectedSkillName) {
-                    throw new Error(tr('selectSkillFirst'));
-                }
-                if (node.file.kind === 'binary') {
-                    const error = new Error(tr('cannotDisplayBinarySkillFile', { path: node.path }));
-                    this.reportError(error);
-                    throw error;
-                }
-
-                try {
-                    const result = await requireSkillApi().readFile({
-                        name: this.selectedSkillName,
-                        path: node.path,
-                        maxChars: SKILL_FILE_VIEW_MAX_CHARS,
-                    });
-                    openSkillFileViewer(result);
-                } catch (error) {
-                    this.reportError(error);
-                    throw error;
-                }
-            },
-            async clearSkillImportDraft() {
-                await requireSkillApi().discardPickedImport?.(this.skillImportInput);
-                this.skillImportInput = null;
-                this.skillImportPreview = null;
-            },
-            async pickAndPreviewSkillImport() {
-                try {
-                    await this.clearSkillImportDraft();
-                    const input = await requireSkillApi().pickImportArchive();
-                    if (!input) {
-                        return;
-                    }
-
-                    this.skillImportInput = input;
-                    this.skillImportConflictStrategy = 'skip';
-                    this.skillImportPreview = await requireSkillApi().previewImport(input);
-                } catch (error) {
-                    this.skillImportInput = null;
-                    this.skillImportPreview = null;
-                    this.reportError(error);
-                    throw error;
-                }
-            },
-            async installSkillImport() {
-                if (!this.skillImportInput || !this.skillImportPreview) {
-                    throw new Error(tr('previewSkillImportFirst'));
-                }
-
-                try {
-                    const request = { input: this.skillImportInput };
-                    if (this.skillImportHasConflict) {
-                        request.conflictStrategy = this.skillImportConflictStrategy;
-                    }
-                    const result = await requireSkillApi().installImport(request);
-                    this.skills = await requireSkillApi().list();
-                    this.selectedSkillName = result.name;
-                    this.expandedSkillFolders = {};
-                    this.skillImportInput = null;
-                    this.skillImportPreview = null;
-                    await this.loadSelectedSkillFiles();
-                    this.toast(tr('skillInstallToast', {
-                        action: translateSkillInstallAction(result.action),
-                        name: result.name,
-                    }));
-                } catch (error) {
-                    this.skillImportInput = null;
-                    this.skillImportPreview = null;
-                    this.reportError(error);
-                    throw error;
-                }
-            },
-            async exportSelectedSkill() {
-                if (!this.selectedSkillName) {
-                    throw new Error(tr('selectSkillFirst'));
-                }
-                const payload = await requireSkillApi().exportSkill({ name: this.selectedSkillName });
-                const anchor = document.createElement('a');
-                anchor.href = `data:application/zip;base64,${payload.contentBase64}`;
-                anchor.download = payload.fileName;
-                document.body.appendChild(anchor);
-                anchor.click();
-                anchor.remove();
-                this.toast(tr('exportedSkill', { name: this.selectedSkillName }));
-            },
-            async deleteSelectedSkill() {
-                if (!this.selectedSkillName) {
-                    throw new Error(tr('selectSkillFirst'));
-                }
-                const name = this.selectedSkillName;
-                if (!await confirmAction(tr('deleteSkillConfirm', { name }))) {
-                    return;
-                }
-
-                await this.clearSkillImportDraft();
-                await requireSkillApi().deleteSkill({ name });
-                this.expandedSkillFolders = {};
-                this.skillFiles = [];
-                await this.refreshSkills();
-                this.toast(tr('deletedSkill', { name }));
             },
             prettyJson(value) {
                 return prettyJson(value);
@@ -765,6 +918,9 @@ export function createAgentSystemPanelRoot({ requestClose }) {
             },
             toast(message) {
                 toastr.success(message);
+            },
+            warn(message) {
+                toastr.warning(message);
             },
         },
         template: `
@@ -806,19 +962,56 @@ export function createAgentSystemPanelRoot({ requestClose }) {
                                     <h4>{{ tr('profiles') }}</h4>
                                     <span>{{ tr('profileCount', { count: profiles.length }) }}</span>
                                 </div>
-                                <button v-for="profile in profiles" :key="profile.id" type="button" :class="{ active: selectedProfileId === profile.id }" @click="selectProfile(profile.id)">
+                                <label class="ttas-field ttas-side-active-profile">
+                                    <span>{{ tr('activeProfile') }}</span>
+                                    <select :value="activeProfileId" @change="setActiveProfile($event.target.value)">
+                                        <option v-for="profile in activeProfileOptions" :key="profile.id" :value="profile.id">{{ profile.displayName || profile.id }}</option>
+                                    </select>
+                                </label>
+                                <button
+                                    v-for="profile in profiles"
+                                    :key="profile.id"
+                                    type="button"
+                                    :class="{ active: editingProfileId === profile.id, 'is-run-profile': activeProfileId === profile.id }"
+                                    @click="selectProfile(profile.id)"
+                                >
                                     <strong>{{ profile.displayName }}</strong>
-                                    <span>{{ profile.id }}</span>
+                                    <span>
+                                        {{ profile.id }}
+                                        <em v-if="activeProfileId === profile.id" class="ttas-active-profile-badge">{{ tr('activeProfileShort') }}</em>
+                                    </span>
                                     <small v-if="profile.description">{{ profile.description }}</small>
                                 </button>
                             </aside>
+                            <nav class="ttas-section-rail" :aria-label="tr('profileSections')">
+                                <button
+                                    v-for="section in visibleProfileSections"
+                                    :key="section.id"
+                                    type="button"
+                                    class="ttas-section-jump"
+                                    :class="{ active: activeProfileSectionId === section.id }"
+                                    :title="tr(section.labelKey)"
+                                    @click="scrollToProfileSection(section.id)"
+                                >
+                                    <i class="fa-solid" :class="section.icon"></i>
+                                    <span>{{ tr(section.labelKey) }}</span>
+                                </button>
+                            </nav>
                             <div class="ttas-editor">
-                                <label class="ttas-mobile-select ttas-field">
-                                    <span>{{ tr('profiles') }}</span>
-                                    <select :value="selectedProfileId" @change="selectProfile($event.target.value)">
-                                        <option v-for="profile in profiles" :key="profile.id" :value="profile.id">{{ profile.displayName }}</option>
-                                    </select>
-                                </label>
+                                <div class="ttas-mobile-profile-controls">
+                                    <label class="ttas-field">
+                                        <span>{{ tr('editingProfile') }}</span>
+                                        <select :value="editingProfileId" @change="selectProfile($event.target.value)">
+                                            <option v-for="profile in profiles" :key="profile.id" :value="profile.id">{{ profile.displayName }}</option>
+                                        </select>
+                                    </label>
+                                    <label class="ttas-field">
+                                        <span>{{ tr('activeProfile') }}</span>
+                                        <select :value="activeProfileId" @change="setActiveProfile($event.target.value)">
+                                            <option v-for="profile in activeProfileOptions" :key="profile.id" :value="profile.id">{{ profile.displayName || profile.id }}</option>
+                                        </select>
+                                    </label>
+                                </div>
 
                                 <div class="ttas-editor-hero">
                                     <div class="ttas-hero-copy">
@@ -848,6 +1041,19 @@ export function createAgentSystemPanelRoot({ requestClose }) {
                                             <span>{{ tr('delete') }}</span>
                                         </button>
                                     </div>
+                                    <div class="ttas-profile-mode-switch" :aria-label="tr('profileView')">
+                                        <button
+                                            v-for="mode in profileEditModes"
+                                            :key="mode.id"
+                                            type="button"
+                                            class="menu_button menu_button_icon"
+                                            :class="{ active: profileEditMode === mode.id }"
+                                            @click="setProfileEditMode(mode.id)"
+                                        >
+                                            <i class="fa-solid" :class="mode.icon"></i>
+                                            <span>{{ tr(mode.labelKey) }}</span>
+                                        </button>
+                                    </div>
                                     <div class="ttas-stat-grid">
                                         <div v-for="stat in profileStats" :key="stat.label" class="ttas-stat">
                                             <i class="fa-solid" :class="stat.icon"></i>
@@ -857,7 +1063,7 @@ export function createAgentSystemPanelRoot({ requestClose }) {
                                     </div>
                                 </div>
 
-                                <div class="ttas-section">
+                                <div class="ttas-section" data-ttas-profile-section="identity">
                                     <div class="ttas-section-title">
                                         <i class="fa-solid fa-fingerprint"></i>
                                         <h4>{{ tr('identity') }}</h4>
@@ -878,7 +1084,134 @@ export function createAgentSystemPanelRoot({ requestClose }) {
                                     </div>
                                 </div>
 
-                                <div class="ttas-section">
+                                <div class="ttas-section" data-ttas-profile-section="binding">
+                                    <div class="ttas-section-title">
+                                        <i class="fa-solid fa-sliders"></i>
+                                        <h4>{{ tr('presetAndModel') }}</h4>
+                                    </div>
+                                    <div class="ttas-form-grid">
+                                        <label class="ttas-field">
+                                            <span>{{ tr('presetSource') }}</span>
+                                            <select :value="draft.preset.mode" :disabled="isBuiltinProfile" @change="setPresetMode($event.target.value)">
+                                                <option value="currentPromptSnapshot">{{ tr('currentPromptPreset') }}</option>
+                                                <option value="ref">{{ tr('savedChatCompletionPreset') }}</option>
+                                                <option value="none">{{ tr('noPromptPreset') }}</option>
+                                            </select>
+                                        </label>
+                                        <label v-if="draft.preset.mode === 'ref'" class="ttas-field">
+                                            <span>{{ tr('savedPreset') }}</span>
+                                            <select :value="draft.preset.ref?.name || ''" :disabled="isBuiltinProfile" @change="setPresetName($event.target.value)">
+                                                <option v-if="availablePresetOptions.length === 0" value="">{{ tr('none') }}</option>
+                                                <option v-for="name in availablePresetOptions" :key="name" :value="name">{{ name }}</option>
+                                            </select>
+                                        </label>
+                                        <div v-else class="ttas-binding-status">
+                                            <i class="fa-solid fa-scroll"></i>
+                                            <strong>{{ presetSummaryLabel }}</strong>
+                                            <span>{{ tr('preset') }}</span>
+                                        </div>
+
+                                        <label class="ttas-field">
+                                            <span>{{ tr('modelSource') }}</span>
+                                            <select :value="draft.model.mode" :disabled="isBuiltinProfile" @change="setModelMode($event.target.value)">
+                                                <option value="currentPromptSnapshot">{{ tr('currentChatModel') }}</option>
+                                                <option v-if="draft.model.mode === 'requiresConfiguration'" value="requiresConfiguration">{{ tr('modelRequiresConfiguration') }}</option>
+                                                <option value="connectionRef" :disabled="modelTargets.length === 0 && draft.model.mode !== 'connectionRef'">{{ tr('savedModelTarget') }}</option>
+                                            </select>
+                                        </label>
+                                        <label v-if="draft.model.mode === 'connectionRef' && modelTargets.length > 0" class="ttas-field">
+                                            <span>{{ tr('savedModel') }}</span>
+                                            <select :value="selectedModelTargetId" :disabled="isBuiltinProfile" @change="setModelTarget($event.target.value)">
+                                                <option v-if="hasExternalModelBinding" value="">{{ modelSummaryLabel }}</option>
+                                                <option v-for="target in modelTargets" :key="target.id" :value="target.id">{{ target.name || target.model }}</option>
+                                            </select>
+                                        </label>
+                                        <div v-else class="ttas-binding-status">
+                                            <i class="fa-solid fa-microchip"></i>
+                                            <strong>{{ modelSummaryLabel }}</strong>
+                                            <span>{{ tr('model') }}</span>
+                                        </div>
+
+                                        <div v-if="selectedModelTarget" class="ttas-binding-summary ttas-span-2">
+                                            <i class="fa-solid fa-plug-circle-check"></i>
+                                            <div>
+                                                <strong>{{ selectedModelTarget.name || selectedModelTarget.model }}</strong>
+                                                <div class="ttas-tool-badge-row">
+                                                    <span v-for="badge in modelTargetBadges(selectedModelTarget)" :key="badge">{{ badge }}</span>
+                                                </div>
+                                            </div>
+                                        </div>
+                                        <div v-else-if="hasExternalModelBinding" class="ttas-binding-summary ttas-binding-warning ttas-span-2">
+                                            <i class="fa-solid fa-link"></i>
+                                            <div>
+                                                <strong>{{ draft.model.connectionRef }}</strong>
+                                                <span>{{ draft.model.modelId }}</span>
+                                            </div>
+                                        </div>
+                                    </div>
+                                </div>
+
+                                <div v-if="profileEditMode === 'main'" class="ttas-section" data-ttas-profile-section="main-delegation">
+                                    <div class="ttas-section-title">
+                                        <i class="fa-solid fa-diagram-project"></i>
+                                        <h4>{{ tr('mainAgentControl') }}</h4>
+                                    </div>
+                                    <div class="ttas-delegation-panel">
+                                        <label class="ttas-switch-row">
+                                            <input type="checkbox" :checked="draft.delegation.canDelegate" :disabled="isBuiltinProfile" @change="setCanDelegate($event.target.checked)" />
+                                            <span>
+                                                <strong>{{ tr('delegateToSubAgents') }}</strong>
+                                                <small>{{ tr('delegateToSubAgentsHint') }}</small>
+                                            </span>
+                                        </label>
+                                        <div v-if="draft.delegation.canDelegate" class="ttas-form-grid ttas-delegation-controls">
+                                            <label class="ttas-field">
+                                                <span>{{ tr('maxConcurrentSubAgents') }}</span>
+                                                <input class="text_pole" type="number" min="1" v-model.number="draft.delegation.maxConcurrentInvocations" :disabled="isBuiltinProfile" />
+                                            </label>
+                                            <label class="ttas-field">
+                                                <span>{{ tr('maxSubAgentTasks') }}</span>
+                                                <input class="text_pole" type="number" min="1" v-model.number="draft.delegation.maxInvocationsPerRun" :disabled="isBuiltinProfile" />
+                                            </label>
+                                        </div>
+                                    </div>
+                                </div>
+
+                                <div v-if="profileEditMode === 'subagent'" class="ttas-section" data-ttas-profile-section="subagent-access">
+                                    <div class="ttas-section-title">
+                                        <i class="fa-solid fa-people-arrows"></i>
+                                        <h4>{{ tr('subAgentAccess') }}</h4>
+                                    </div>
+                                    <div class="ttas-delegation-panel">
+                                        <label class="ttas-switch-row">
+                                            <input type="checkbox" :checked="isCallableAsSubAgent" :disabled="isBuiltinProfile" @change="setCallableAsSubAgent($event.target.checked)" />
+                                            <span>
+                                                <strong>{{ tr('callableSubAgentToggle') }}</strong>
+                                                <small>{{ tr('callableSubAgentHint') }}</small>
+                                            </span>
+                                        </label>
+                                        <div v-if="isCallableAsSubAgent" class="ttas-form-grid ttas-delegation-controls">
+                                            <label class="ttas-field ttas-span-2">
+                                                <span>{{ tr('agentFacingDescription') }}</span>
+                                                <textarea class="text_pole textarea_compact" rows="4" v-model="draft.delegation.descriptionForAgents" :disabled="isBuiltinProfile" :placeholder="draft.description"></textarea>
+                                                <small class="ttas-field-hint">
+                                                    <i class="fa-solid fa-circle-info" aria-hidden="true"></i>
+                                                    <span>{{ tr('agentFacingDescriptionHint') }}</span>
+                                                </small>
+                                            </label>
+                                            <label class="ttas-field ttas-span-2">
+                                                <span>{{ tr('allowedCallers') }}</span>
+                                                <input class="text_pole" v-model="draft.delegation.allowedCallersCsv" :disabled="isBuiltinProfile" />
+                                                <small class="ttas-field-hint">
+                                                    <i class="fa-solid fa-circle-info" aria-hidden="true"></i>
+                                                    <span>{{ tr('allowedCallersHint') }}</span>
+                                                </small>
+                                            </label>
+                                        </div>
+                                    </div>
+                                </div>
+
+                                <div class="ttas-section" data-ttas-profile-section="run">
                                     <div class="ttas-section-title">
                                         <i class="fa-solid fa-gauge-high"></i>
                                         <h4>{{ tr('runPolicy') }}</h4>
@@ -886,7 +1219,7 @@ export function createAgentSystemPanelRoot({ requestClose }) {
                                     <div class="ttas-form-grid">
                                         <label class="ttas-field">
                                             <span>{{ tr('presentation') }}</span>
-                                            <select v-model="draft.run.presentation" :disabled="isBuiltinProfile">
+                                            <select :value="draft.run.presentation" :disabled="isBuiltinProfile || isSubAgentPresentationLocked" @change="setRunPresentation($event.target.value)">
                                                 <option value="foreground">{{ tr('foreground') }}</option>
                                                 <option value="background">{{ tr('background') }}</option>
                                             </select>
@@ -916,7 +1249,7 @@ export function createAgentSystemPanelRoot({ requestClose }) {
                                     </div>
                                 </div>
 
-                                <div class="ttas-section">
+                                <div class="ttas-section" data-ttas-profile-section="context">
                                     <div class="ttas-section-title">
                                         <i class="fa-solid fa-layer-group"></i>
                                         <h4>{{ tr('initialContext') }}</h4>
@@ -937,18 +1270,18 @@ export function createAgentSystemPanelRoot({ requestClose }) {
                                     </div>
                                 </div>
 
-                                <div class="ttas-section">
+                                <div class="ttas-section" data-ttas-profile-section="prompt">
                                     <div class="ttas-section-title">
                                         <i class="fa-solid fa-terminal"></i>
                                         <h4>{{ tr('prompt') }}</h4>
                                     </div>
                                     <label class="ttas-field">
                                         <span>{{ tr('agentSystemPrompt') }}</span>
-                                        <textarea class="text_pole textarea_compact ttas-system-prompt-textarea" rows="12" v-model="draft.instructions.agentSystemPrompt" :disabled="isBuiltinProfile"></textarea>
+                                        <textarea class="text_pole textarea_compact ttas-system-prompt-textarea" rows="12" :value="agentSystemPromptEditorValue" :placeholder="agentSystemPromptPlaceholder" :disabled="isBuiltinProfile" @input="setAgentSystemPromptDraft"></textarea>
                                     </label>
                                 </div>
 
-                                <div class="ttas-section">
+                                <div class="ttas-section" data-ttas-profile-section="tools">
                                     <div class="ttas-section-title">
                                         <i class="fa-solid fa-screwdriver-wrench"></i>
                                         <h4>{{ tr('capabilityMatrix') }}</h4>
@@ -1063,7 +1396,7 @@ export function createAgentSystemPanelRoot({ requestClose }) {
                                     </div>
                                 </div>
 
-                                <div class="ttas-section">
+                                <div class="ttas-section" data-ttas-profile-section="skills">
                                     <div class="ttas-section-title">
                                         <i class="fa-solid fa-book"></i>
                                         <h4>{{ tr('skillAccess') }}</h4>
@@ -1088,7 +1421,7 @@ export function createAgentSystemPanelRoot({ requestClose }) {
                                     </div>
                                 </div>
 
-                                <div class="ttas-section">
+                                <div class="ttas-section" data-ttas-profile-section="workspace">
                                     <div class="ttas-section-title">
                                         <i class="fa-solid fa-folder-tree"></i>
                                         <h4>{{ tr('workspaceAccess') }}</h4>
@@ -1111,7 +1444,7 @@ export function createAgentSystemPanelRoot({ requestClose }) {
                                     </div>
                                 </div>
 
-                                <div class="ttas-section">
+                                <div v-if="profileEditMode === 'main'" class="ttas-section" data-ttas-profile-section="output">
                                     <div class="ttas-section-title">
                                         <i class="fa-solid fa-file-lines"></i>
                                         <h4>{{ tr('outputArtifact') }}</h4>
@@ -1128,7 +1461,7 @@ export function createAgentSystemPanelRoot({ requestClose }) {
                                     </div>
                                 </div>
 
-                                <div class="ttas-section ttas-json-section">
+                                <div class="ttas-section ttas-json-section" data-ttas-profile-section="json">
                                     <div class="ttas-pane-header">
                                         <div class="ttas-section-title">
                                             <i class="fa-solid fa-code"></i>
@@ -1141,139 +1474,6 @@ export function createAgentSystemPanelRoot({ requestClose }) {
                                     </div>
                                     <textarea class="text_pole ttas-json" v-model="draftJson" :readonly="isBuiltinProfile"></textarea>
                                 </div>
-                            </div>
-                        </div>
-                    </section>
-
-                    <section v-else-if="activeTab === 'skills'" key="skills" class="ttas-panel">
-                        <div class="ttas-grid">
-                            <aside class="ttas-list ttas-side-list">
-                                <div class="ttas-list-header">
-                                    <h4>{{ tr('skills') }}</h4>
-                                    <span>{{ tr('skillCount', { count: skills.length }) }}</span>
-                                </div>
-                                <button v-for="skill in skills" :key="skill.name" type="button" :class="{ active: selectedSkillName === skill.name }" @click="selectSkill(skill.name)">
-                                    <strong>{{ skill.displayName || skill.name }}</strong>
-                                    <span>{{ skill.name }}</span>
-                                    <small>{{ skill.description }}</small>
-                                </button>
-                                <p v-if="skills.length === 0" class="ttas-empty">{{ tr('noSkillsInstalled') }}</p>
-                            </aside>
-
-                            <div class="ttas-pane ttas-skill-pane">
-                                <label class="ttas-mobile-select ttas-field">
-                                    <span>{{ tr('skills') }}</span>
-                                    <select :value="selectedSkillName" @change="selectSkill($event.target.value)" :disabled="skills.length === 0">
-                                        <option v-for="skill in skills" :key="skill.name" :value="skill.name">{{ skill.displayName || skill.name }}</option>
-                                    </select>
-                                </label>
-
-                                <div class="ttas-skill-hero">
-                                    <div v-if="selectedSkill" class="ttas-skill-meta">
-                                        <div class="ttas-eyebrow">{{ selectedSkill.name }}</div>
-                                        <h4>{{ selectedSkill.displayName || selectedSkill.name }}</h4>
-                                        <p>{{ selectedSkill.description }}</p>
-                                        <div class="ttas-tags">
-                                            <span v-for="tag in selectedSkillTags" :key="tag">{{ tag }}</span>
-                                        </div>
-                                    </div>
-                                    <div class="ttas-editor-actions">
-                                        <button type="button" class="menu_button menu_button_icon" @click="refreshSkills">
-                                            <i class="fa-solid fa-rotate"></i>
-                                            <span>{{ tr('refresh') }}</span>
-                                        </button>
-                                        <button type="button" class="menu_button menu_button_icon" @click="exportSelectedSkill" :disabled="!selectedSkillName">
-                                            <i class="fa-solid fa-file-export"></i>
-                                            <span>{{ tr('export') }}</span>
-                                        </button>
-                                        <button type="button" class="menu_button menu_button_icon ttas-danger-button" @click="deleteSelectedSkill" :disabled="!selectedSkillName">
-                                            <i class="fa-solid fa-trash-can"></i>
-                                            <span>{{ tr('delete') }}</span>
-                                        </button>
-                                    </div>
-                                </div>
-
-                                <div class="ttas-section ttas-files-section">
-                                    <div class="ttas-section-title">
-                                        <i class="fa-solid fa-folder-open"></i>
-                                        <h4>{{ tr('files') }}</h4>
-                                    </div>
-                                    <div class="ttas-file-viewport" :class="{ loading: loadingSkillFiles }">
-                                        <div v-if="loadingSkillFiles" class="ttas-file-loading" role="status" aria-live="polite">
-                                            <span>{{ tr('loadingSkillFiles') }}</span>
-                                            <div class="ttas-file-loading-lines" aria-hidden="true">
-                                                <i v-for="index in 5" :key="index"></i>
-                                            </div>
-                                        </div>
-                                        <ul v-else-if="selectedSkillFileTree.length > 0" class="ttas-file-tree ttas-file-tree-root">
-                                            <SkillFileTreeNode
-                                                v-for="node in selectedSkillFileTree"
-                                                :key="node.path"
-                                                :node="node"
-                                                :depth="0"
-                                                :is-folder-open="isFolderOpen"
-                                                @toggle-folder="toggleSkillFolder"
-                                                @open-file="openSkillFile"
-                                            />
-                                        </ul>
-                                        <p v-else class="ttas-empty ttas-file-empty">{{ tr('noFilesFoundForSkill') }}</p>
-                                    </div>
-                                </div>
-                            </div>
-                        </div>
-
-                        <div class="ttas-section">
-                            <div class="ttas-section-title">
-                                <i class="fa-solid fa-box-archive"></i>
-                                <h4>{{ tr('importSkillArchive') }}</h4>
-                            </div>
-                            <div class="ttas-toolbar">
-                                <button type="button" class="menu_button menu_button_icon" @click="pickAndPreviewSkillImport">
-                                    <i class="fa-solid fa-file-import"></i>
-                                    <span>{{ tr('import') }}</span>
-                                </button>
-                                <button type="button" class="menu_button menu_button_icon" @click="installSkillImport" :disabled="!skillImportPreview">
-                                    <i class="fa-solid fa-box-archive"></i>
-                                    <span>{{ tr('install') }}</span>
-                                </button>
-                                <select v-if="skillImportHasConflict" v-model="skillImportConflictStrategy">
-                                    <option value="skip">{{ tr('skipConflict') }}</option>
-                                    <option value="replace">{{ tr('replaceConflict') }}</option>
-                                </select>
-                            </div>
-                            <div v-if="skillImportPath" class="ttas-import-path">
-                                <i class="fa-solid fa-file-zipper"></i>
-                                <span>{{ skillImportPath }}</span>
-                            </div>
-                            <div v-if="skillImportPreview" class="ttas-import-preview">
-                                <div class="ttas-import-summary">
-                                    <div>
-                                        <span>{{ tr('name') }}</span>
-                                        <strong>{{ skillImportPreviewSkill.name }}</strong>
-                                    </div>
-                                    <div>
-                                        <span>{{ tr('conflict') }}</span>
-                                        <strong>{{ skillImportConflictText }}</strong>
-                                    </div>
-                                    <div>
-                                        <span>{{ tr('files') }}</span>
-                                        <strong>{{ tr('fileCount', { count: skillImportPreviewSkill.fileCount }) }}</strong>
-                                    </div>
-                                    <div>
-                                        <span>{{ tr('size') }}</span>
-                                        <strong>{{ tr('byteCount', { count: skillImportPreviewSkill.totalBytes }) }}</strong>
-                                    </div>
-                                </div>
-                                <div v-if="skillImportWarnings.length > 0" class="ttas-warning-list">
-                                    <strong>{{ tr('importWarnings', { count: skillImportWarnings.length }) }}</strong>
-                                    <ul>
-                                        <li v-for="warning in skillImportWarnings" :key="warning">{{ warning }}</li>
-                                    </ul>
-                                </div>
-                                <details class="ttas-details">
-                                    <summary>{{ tr('importDetails') }}</summary>
-                                    <pre class="ttas-json">{{ prettyJson(skillImportPreview) }}</pre>
-                                </details>
                             </div>
                         </div>
                     </section>

@@ -158,13 +158,20 @@ Policy violation 必须写 journal 并 fail-fast，除非这是模型可恢复�
 
 ### 7.0 当前实现
 
-截至 2026-05-04，当前 registry 开放 chat / world info / skill / workspace 四类十三个内建工具。Registry 只产 canonical `AgentToolSpec`，provider-facing schema/alias 由 gateway 边界转换。Profile 会在运行时过滤 visible tool list，并可替换 model-facing ToolSpec copy 的工具 description 与参数 description；canonical specs 不被修改。
+截至 2026-05-30，当前 registry 开放 agent / chat / world info / dice / skill / workspace 六类内建工具。Registry 只产 canonical `AgentToolSpec`，provider-facing schema/alias 由 gateway 边界转换。Profile 会在运行时过滤 visible tool list，并可替换 model-facing ToolSpec copy 的工具 description 与参数 description；canonical specs 不被修改。return-mode child invocation 会在 runtime 层收窄工具面：移除 chat commit / run finish / delegation tools，并注入 runtime-only `task.return`。child 与请求它的 Agent 使用同一套逻辑 workspace path；runtime 只按 target Profile workspace policy 调整当前 invocation 的 visible/writable roots，不做 child 专用路径映射。
+
+Agent-facing 文案必须从调用或执行 Agent 的角度描述可操作路径：`agent.delegate` 鼓励在 task brief 中给出相关 workspace path 与期望 artifact；return-mode workspace tools 只提示 visible/writable roots 与任务中的普通 workspace path，不暴露 physical mapping、CAS 参数或 runtime id。
 
 | Canonical name | Model-facing alias | Side effect | 状态 |
 | --- | --- | --- | --- |
+| `agent.list` | `agent_list` | 只读列出当前 Agent 可调用的 Agent Profile 目录 | 已落地 |
+| `agent.delegate` | `agent_delegate` | 创建 return-mode 子任务，不立即返回结果 | 已落地 |
+| `agent.await` | `agent_await` | 查询或等待当前 invocation 创建的 delegated task 结果 | 已落地 |
+| `task.return` | `task_return` | return-mode child invocation 提交任务结果并结束 child work；runtime-only，不允许写入 profile tools.allow | 已落地 |
 | `chat.search` | `chat_search` | 只读搜索当前聊天，返回 message index、snippet 与 ref | 已落地 |
 | `chat.read_messages` | `chat_read_messages` | 只读按 message index 读取当前聊天消息，可读取字符范围 | 已落地 |
 | `worldinfo.read_activated` | `worldinfo_read_activated` | 只读读取本轮 run 捕获的最终激活世界书条目 | 已落地 |
+| `dice.roll` | `dice_roll` | 只读随机投骰；支持 `d6`、`1d20`、`3d6+4` 等轻量 dice notation，默认 Profile 不启用 | 已落地 |
 | `skill.list` | `skill_list` | 只读列出已安装 Skill 索引摘要 | 已落地 |
 | `skill.search` | `skill_search` | 只读搜索单个可见 Skill 内的 UTF-8 文本文件，返回 snippet 与 ref | 已落地 |
 | `skill.read` | `skill_read` | 只读读取已安装 Skill 内的 UTF-8 文本文件或范围 | 已落地 |
@@ -190,11 +197,52 @@ persist/
 
 工具参数会写入 `tool-args/call_<sha256_8byte_hex(call-id)>.json`，工具结果会写入 `tool-results/call_<sha256_8byte_hex(call-id)>.json`；本地文件名只使用 SHA-256 前 8 字节 hex。provider 返回的原始 `call_id` 只作为不透明业务 ID 保存在 JSON 内容、journal payload 与下一轮 canonical `ToolResult` part 中，不作为本地文件名。Gateway 会在 provider 边界把它转换为对应 provider 格式。工具结果不会写入 SillyTavern chat 楼层。
 
-`workspace.apply_patch` 使用 Claude Code 风格的 `old_string` / `new_string` 单文件精确替换。未完整读取、版本变化、匹配 0 次或多次会作为 recoverable tool error 返回模型。模型传入的非法 path、空 path、不可见/不可写 path 也作为可恢复工具错误回填；repository 内部 escape/symlink/IO、journal、checkpoint、序列化、取消和模型响应结构错误仍 fail-fast。
+`workspace.apply_patch` 使用 Claude Code 风格的 `old_string` / `new_string` 单文件精确替换。`old_string` 必须来自模型本 run 已读到的文本片段，或来自本 run 创建/完整替换后已经完整已知的文件；runtime 仍会读取当前完整文件检查版本与全文件唯一匹配，但不会把完整文件隐式塞回模型上下文。版本变化、匹配 0 次或多次会作为 recoverable tool error 返回模型；基于部分读取的 patch 一旦失败，同文件后续 patch 必须先完整读取，避免模型在不确定上下文上反复试错。`replace_all=true` 可能修改未读位置，因此必须在完整读取后使用。`workspace.write_file` 支持 `mode = replace | append`，默认 `replace`。`replace` 对已存在文件复用同一个 session read-state 做 CAS：模型不需要传 `expectedSha256`，schema 不暴露 overwrite policy；若文件在最近读取/写入后被其他 invocation 修改，会返回可恢复的 stale-file 工具错误，要求重新读取后再写。`append` 会把 `content` 原样追加到文件末尾，目标缺失时创建文件；不会自动补换行，模型需要新行时应把前导 `\n` 放进 `content`。`append` 工具调用本身只在新建文件或追加前文件已完整读入且版本匹配时更新完整 read-state，避免未读既有内容在同一轮内被隐式授权为后续 rewrite/patch 的依据。模型传入的非法 path、空 path、非法 mode、不可见/不可写 path 也作为可恢复工具错误回填；目标 path 实际指向目录的读写请求会作为 `workspace.path_is_directory` 业务错误回填，提示模型改用 `workspace_list_files`。repository 内部 escape/symlink/journal、checkpoint、序列化、取消和模型响应结构错误仍 fail-fast。
 
-当前没有 MCP、shell、extension bridge、profile routing、Plan Mode runtime 或审批工具。
+`workspace.commit` 与 `workspace.finish` 的契约：模型可以多次 commit；当全部修订与 commit 完成后，必须用 `workspace.finish` 收口，不能用纯文本代替最终 answer。`workspace.commit` 工具的返回字符串只做温和提醒，提示模型可继续修订并再次 commit，但最终不要忘记 finish。
 
-### 7.1 后续内置工具候选
+如果模型一回合内仍然返回 0 个 tool_calls（drift），loop runner 会做"软纠正"（issue #64）：把模型的纯文本回复捕获到 workspace 的 `direct_output.md`（默认 `output/direct_output.md`，实际跟随当前 profile 的 messageBody artifact root），写 `direct_output_captured` 与 checkpoint；再把该 assistant 回复推进 history，并追加一条 `user` 角色的合成提醒，让模型在下一轮通过当前 invocation 的结束工具补回流程。root run 使用 `workspace_commit` / `workspace_finish`，return-mode child 使用 `task_return`。direct output 本身没有独立的一次性上限；只要仍有下一轮模型调用预算，就会继续纠偏。每次都会写一条 `drift_recovery_attempted` 事件。
+
+- 软纠正后模型调用了 `workspace_finish`，或继续修订并再次 `workspace_commit` 后再 `workspace_finish` → run 继续，无 rollback。
+- 软纠正后模型再次 0 tool_calls 且已经没有下一轮预算 → 回落到 `model.tool_call_required` 失败路径；若没有成功 chat commit，则写 `run_failed`（`userRetryable=true`）；若已有成功 chat commit，则写 `run_partial_success`，保留已提交聊天输出并以 warning 暴露底层错误。
+
+违反此契约的其它形态（`agent.tool_after_finish` / `agent.max_tool_rounds_exceeded`）目前不走软纠正，直接进入同一终态分类：没有成功 chat commit 时 fail-fast；已有成功 chat commit 时 `run_partial_success`。细节见 `RunEventJournal.md`。
+
+当前没有 MCP、shell、extension bridge、profile routing、Plan Mode runtime、模型可见 task cancel、`agent.handoff` 或审批工具。
+
+### 7.1 Agent Delegation Tools
+
+`agent.list`
+
+- Read-only。
+- 根据当前 Profile delegation policy 与 target Profile callable policy，列出可调用 Agent。
+- 支持 `purpose = any | delegate | handoff`、`query`、`limit`。
+- 当前 handoff 仍是后续计划；在 `agent.handoff` 落地前，生产 Profile 不应把 handoff 能力作为可执行路径交给模型。
+
+`agent.delegate`
+
+- Mutating/control。
+- 创建 return-mode `AgentTaskRecord` 与 child `AgentInvocation`。
+- 参数只包含 `agentId`、`task` 与可选 `budget`；不接受 `execution`、`continuation`、`invocationId` 等 runtime 字段。
+- 子任务提交给当前 run 的 `AgentTaskScheduler` 后台执行；父 Agent 不需要阻塞在 `agent.delegate` 上。
+
+`agent.await`
+
+- Read-only/control。
+- 查询或等待当前 invocation 自己创建的 delegated tasks。
+- 不驱动 queued task 执行；后台 worker 完成后，`agent.await` 只负责等待/渲染已有状态。
+- 返回 markdown result capsule，并保留 structured result 给 journal/audit。
+- 即使父 Agent 不显式 await，terminal child results 也会在下一次父 Agent tool turn 后注入下一轮模型请求。
+- `taskIds` 是可选的精确句柄；省略时面向当前调用者自己启动的 delegated tasks。
+
+`task.return`
+
+- return-mode child invocation 专用。
+- Profile 不得显式允许该工具；runtime 根据 `TaskReturnRequired` exit policy 注入。
+- 调用后写入 `agent-results/<child-invocation-id>.json` 与 `summaries/<workspace-key>-result.md`。
+- child invocation 必须用它结束工作，不能用 `workspace.finish`。
+
+### 7.2 后续内置工具候选
 
 后续优先补齐策略与 checkpoint 工具：
 
@@ -202,7 +250,7 @@ persist/
 workspace.create_checkpoint
 ```
 
-### 7.2 Workspace Tools
+### 7.3 Workspace Tools
 
 `workspace.list_files`
 
@@ -224,20 +272,23 @@ workspace.create_checkpoint
 - Read-only。
 - 只能读 visible resource。
 - 支持 `start_line` / `line_count` 行范围，也支持 `start_char` / `max_chars` 字符范围；两种范围不能混用。
-- 完整读取会记录 read-state；部分读取只用于定位和理解，不解锁 `workspace.apply_patch`。
-- 受 byte、line 与 partial char 上限控制。
+- 完整读取会记录完整 read-state；部分读取会记录实际读到的文本片段，允许 `workspace.apply_patch` 替换该片段中出现的唯一 `old_string`。
+- 受内部 byte 上限、line 与 partial char 上限控制。
 
 `workspace.write_file`
 
 - Mutating。
-- 只能写 generated/materialized writable path。
+- 只能写 writable path；return-mode child 应把 `summaries/` / `scratch/` 用作私有笔记，只在任务要求 artifact 或 edit 时写共享 writable roots。
+- `mode` 默认为 `replace`；`append` 把 `content` 原样追加到文件末尾，文件不存在时创建文件。
+- `append` 不自动补换行；需要另起一行时，模型应在 `content` 开头包含 `\n`。
 - 写后应 checkpoint。
+- `replace` 写已存在文件若发生并发修改，会返回 recoverable stale-file tool error；模型重新读取后再写。
 
 `workspace.apply_patch`
 
 - Mutating。
-- 应使用明确 patch 格式。
-- patch 失败返回可恢复 tool error。
+- 应使用明确 patch 格式；编辑已有文件前必须先读到要替换的精确文本，`replace_all=true` 必须完整读取。
+- patch 失败返回可恢复 tool error；如果失败发生在部分读取基础上，同文件再次 patch 前必须完整读取。
 - path escape 是 system failure。
 
 `workspace.create_checkpoint`
@@ -258,8 +309,10 @@ workspace.create_checkpoint
 - 表示模型认为本次 run 已完成。
 - 前台 run 在 finish 前必须至少成功 `workspace.commit` 一次；后台 run 可以无 commit。
 - Runtime 在 finish 收尾阶段提交 `persist/` projection。
+- return-mode child invocation 不可用；child 必须使用 `task.return`。
+- 当前允许在 unfinished child task 存在时结束 root run；finish 会默认取消当前 parent 拥有的 unfinished child tasks，run 收尾会取消剩余 unfinished child tasks。
 
-### 7.3 Chat Tools
+### 7.4 Chat Tools
 
 `chat.search`
 
@@ -282,7 +335,7 @@ workspace.create_checkpoint
 - message index 不存在、范围非法、读取过大属于 recoverable tool error。
 - chat JSONL header 不计入 message index；第一条聊天消息 index 为 0。
 
-### 7.4 Skill Tools
+### 7.5 Skill Tools
 
 `skill.list`
 
@@ -310,7 +363,7 @@ workspace.create_checkpoint
 - `max_chars` 受 Profile 的 `maxReadCharsPerCall` 与 `maxReadCharsPerRun` 控制。
 - 结果进入 journal / tool result / 下一轮 model request。Skill 原始文件保持 read-only；模型需要摘录或改写时应写入 `scratch/`、`summaries/` 或 `output/`。
 
-### 7.5 WorldInfo Tools
+### 7.6 WorldInfo Tools
 
 `worldinfo.read_activated`
 
@@ -465,10 +518,11 @@ result returns to backend journal
 - Rust-owned builtin registry。
 - canonical tool specs 与 provider-safe model alias。
 - Agent runtime 使用 canonical `ToolCall` / `ToolResult` part，provider 边界负责格式转换。
-- chat search/read_messages、worldinfo read_activated、skill list/read、workspace list/read/write/apply_patch/finish。
+- chat search/read_messages、worldinfo read_activated、dice roll、skill list/read、workspace list/read/write/apply_patch/finish。
+- agent list/delegate/await 与 runtime-only task.return 的 return-mode SubAgent MVP。
 - tool arguments / tool results resource refs。
 - recoverable tool error 回填模型。
-- 前 5 轮 workspace write/patch 成功结果会 hydrate 完整文件内容到下一轮模型上下文。
+- workspace write/patch 成功结果只回填摘要、结构化元数据与 resource refs；需要完整内容时由模型显式调用 workspace_read_file。
 - workspace mutation checkpoint。
 - journal events。
 

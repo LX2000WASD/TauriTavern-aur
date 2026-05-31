@@ -1,6 +1,7 @@
-import { DEFAULT_PROFILE_ID, KNOWN_TOOLS, WORKSPACE_ROOTS } from './constants.js';
+import { AGENT_DELEGATION_TOOLS, DEFAULT_PROFILE_ID, KNOWN_TOOLS, RUNTIME_ONLY_TOOLS, WORKSPACE_ROOTS } from './constants.js';
 import { clone } from './host-api.js';
 import { translateAgentSystem as tr } from './i18n.js';
+import { AGENT_MODEL_REQUIRES_CONFIGURATION } from '../../../tauritavern/agent/agent-profile-portable.js';
 import {
     DEFAULT_AGENT_CONTEXT_POLICY,
     normalizeAgentContextPolicy,
@@ -69,117 +70,148 @@ function normalizeToolDescriptions(value) {
     return normalized;
 }
 
-function modelToolName(name) {
-    return String(name).replace(/\./g, '_');
+function normalizePresetBinding(value) {
+    const binding = isPlainObject(value) ? { ...value } : {};
+    const mode = String(binding.mode || 'currentPromptSnapshot').trim() || 'currentPromptSnapshot';
+    if (mode === 'currentPromptSnapshot' || mode === 'none') {
+        return {
+            mode,
+            required: false,
+        };
+    }
+
+    if (mode !== 'ref') {
+        throw new Error(`preset.mode is unsupported: ${mode}`);
+    }
+
+    const ref = isPlainObject(binding.ref) ? binding.ref : {};
+    return {
+        mode: 'ref',
+        ref: {
+            apiId: String(ref.apiId || '').trim(),
+            name: String(ref.name || '').trim(),
+        },
+        required: Boolean(binding.required),
+    };
 }
 
-function getMessageBodyPath(profile) {
-    const artifacts = Array.isArray(profile?.output?.artifacts) ? profile.output.artifacts : [];
-    const artifact = artifacts.find((item) => item?.target === 'messageBody') || artifacts[0];
-    return String(artifact?.path || 'output/main.md');
+function normalizeModelBinding(value) {
+    const binding = isPlainObject(value) ? { ...value } : {};
+    const mode = String(binding.mode || 'currentPromptSnapshot').trim() || 'currentPromptSnapshot';
+    if (mode === 'currentPromptSnapshot') {
+        return {
+            mode: 'currentPromptSnapshot',
+        };
+    }
+    if (mode === AGENT_MODEL_REQUIRES_CONFIGURATION) {
+        return {
+            mode: AGENT_MODEL_REQUIRES_CONFIGURATION,
+        };
+    }
+
+    if (mode !== 'connectionRef') {
+        throw new Error(`model.mode is unsupported: ${mode}`);
+    }
+
+    return {
+        mode: 'connectionRef',
+        connectionRef: String(binding.connectionRef || '').trim(),
+        modelId: String(binding.modelId || '').trim(),
+    };
 }
 
-function visibleToolNames(profile) {
-    const allow = Array.isArray(profile?.tools?.allow) ? profile.tools.allow : KNOWN_TOOLS;
-    const deny = new Set(Array.isArray(profile?.tools?.deny) ? profile.tools.deny : []);
-    return allow.filter((name) => KNOWN_TOOLS.includes(name) && !deny.has(name));
+function normalizeRunPolicy(value) {
+    const policy = isPlainObject(value) ? { ...value } : {};
+    const presentation = String(policy.presentation || 'foreground').trim() || 'foreground';
+    if (presentation !== 'foreground' && presentation !== 'background') {
+        throw new Error(`run.presentation is unsupported: ${presentation}`);
+    }
+    const directRunnable = policy.directRunnable !== false;
+    const modelRetry = isPlainObject(policy.modelRetry) ? policy.modelRetry : {};
+
+    return {
+        presentation: directRunnable ? presentation : 'background',
+        directRunnable,
+        modelRetry: {
+            maxRetries: Number(modelRetry.maxRetries ?? 3),
+            intervalMs: Number(modelRetry.intervalMs ?? 3000),
+        },
+    };
 }
 
-function hasTool(tools, name) {
-    return tools.includes(name);
+function defaultDelegationPolicy() {
+    return {
+        canDelegate: false,
+        canHandoff: false,
+        callable: false,
+        allowAsSubagent: false,
+        allowAsHandoffTarget: false,
+        allowNestedDelegation: false,
+        allowedCallers: ['*'],
+        descriptionForAgents: null,
+        maxConcurrentInvocations: 3,
+        maxInvocationsPerRun: 8,
+        resultBudgetTokens: 8000,
+        maxHandoffDepth: 5,
+    };
 }
 
-function visibleRoots(profile) {
-    return Array.isArray(profile?.workspace?.visibleRoots) && profile.workspace.visibleRoots.length
-        ? profile.workspace.visibleRoots
-        : WORKSPACE_ROOTS;
+function normalizeDelegationPolicy(value) {
+    const defaults = defaultDelegationPolicy();
+    const policy = isPlainObject(value) ? { ...value } : {};
+    const allowedCallers = Object.prototype.hasOwnProperty.call(policy, 'allowedCallersCsv')
+        ? parseCsv(policy.allowedCallersCsv)
+        : (Array.isArray(policy.allowedCallers) ? policy.allowedCallers.map((caller) => String(caller || '').trim()).filter(Boolean) : defaults.allowedCallers);
+    const description = String(policy.descriptionForAgents || '').trim();
+
+    return {
+        canDelegate: Boolean(policy.canDelegate),
+        canHandoff: Boolean(policy.canHandoff),
+        callable: Boolean(policy.callable),
+        allowAsSubagent: Boolean(policy.allowAsSubagent),
+        allowAsHandoffTarget: Boolean(policy.allowAsHandoffTarget),
+        allowNestedDelegation: Boolean(policy.allowNestedDelegation),
+        allowedCallers,
+        descriptionForAgents: description || null,
+        maxConcurrentInvocations: Number(policy.maxConcurrentInvocations ?? defaults.maxConcurrentInvocations),
+        maxInvocationsPerRun: Number(policy.maxInvocationsPerRun ?? defaults.maxInvocationsPerRun),
+        resultBudgetTokens: Number(policy.resultBudgetTokens ?? defaults.resultBudgetTokens),
+        maxHandoffDepth: Number(policy.maxHandoffDepth ?? defaults.maxHandoffDepth),
+    };
 }
 
-function writableRoots(profile) {
-    return Array.isArray(profile?.workspace?.writableRoots) && profile.workspace.writableRoots.length
-        ? profile.workspace.writableRoots
-        : WORKSPACE_ROOTS;
-}
+function applyDelegationToolPolicy(profile) {
+    const delegation = profile.delegation || defaultDelegationPolicy();
+    const runtimeOnly = new Set(RUNTIME_ONLY_TOOLS);
+    const allow = new Set((Array.isArray(profile.tools?.allow) ? profile.tools.allow : [])
+        .filter((tool) => !runtimeOnly.has(tool)));
 
-export function buildDefaultAgentSystemPrompt(profile = {}) {
-    const tools = visibleToolNames(profile);
-    const lines = [
-        'TauriTavern Agent Mode is active.',
-        'Work through the available Agent tools. Tool results are private run state, not chat messages.',
-        `Available tool function names: ${tools.map(modelToolName).join(', ')}.`,
-    ];
-
-    if (hasTool(tools, 'chat.search')) {
-        lines.push(`Use ${modelToolName('chat.search')} to find relevant prior messages when you need more context. Only query is required.`);
-    }
-    if (hasTool(tools, 'chat.read_messages')) {
-        const sourceHint = hasTool(tools, 'chat.search')
-            ? `message indexes from ${modelToolName('chat.search')}`
-            : 'exact indexes you already know';
-        lines.push(`Use ${modelToolName('chat.read_messages')} with ${sourceHint}. For long messages, read smaller ranges with start_char and max_chars.`);
-    }
-    if (hasTool(tools, 'worldinfo.read_activated')) {
-        lines.push(`Use ${modelToolName('worldinfo.read_activated')} when active lore for this run matters.`);
-    }
-    if (hasTool(tools, 'skill.list')) {
-        lines.push(`Use ${modelToolName('skill.list')} to discover visible Agent Skills when reusable writing, editing, planning, style, or character guidance may help.`);
-    }
-    if (hasTool(tools, 'skill.search')) {
-        lines.push(`Use ${modelToolName('skill.search')} to locate relevant text inside large visible Skill files before reading exact ranges.`);
-    }
-    if (hasTool(tools, 'skill.read')) {
-        lines.push(`Use ${modelToolName('skill.read')} to read SKILL.md first, then read referenced Skill files or ranges only when needed.`);
-    }
-    if (hasTool(tools, 'workspace.list_files')) {
-        lines.push(`Use ${modelToolName('workspace.list_files')} to inspect visible workspace files.`);
-    }
-    if (hasTool(tools, 'workspace.search_files')) {
-        lines.push(`Use ${modelToolName('workspace.search_files')} to find relevant text in visible workspace files such as persist/ memory before reading exact ranges.`);
-    }
-    if (hasTool(tools, 'workspace.read_file')) {
-        lines.push(`Use ${modelToolName('workspace.read_file')} before modifying an existing file. Read output has line numbers; never include line number prefixes in old_string or new_string.`);
-    }
-    if (hasTool(tools, 'workspace.apply_patch')) {
-        lines.push(`Use ${modelToolName('workspace.apply_patch')} for precise edits to existing files. The old_string must match exactly and uniquely unless replace_all is true.`);
-    }
-    if (hasTool(tools, 'workspace.write_file')) {
-        lines.push(`Use ${modelToolName('workspace.write_file')} for new files or complete rewrites.`);
-    }
-    if (hasTool(tools, 'workspace.commit')) {
-        lines.push(`Use ${modelToolName('workspace.commit')} to publish a visible workspace file to the current chat message. With no arguments it replaces the run's chat message with ${getMessageBodyPath(profile)}; mode append appends to the same message and creates it if this run has not committed yet.`);
-    }
-
-    const visible = visibleRoots(profile);
-    const writable = writableRoots(profile);
-    if (visible.includes('persist') && writable.includes('persist')) {
-        lines.push('Use persist/ for concise information that should carry into later runs of this same chat, such as durable plot facts, unresolved threads, relationship state, and user style preferences.');
-        lines.push('Do not copy full chat history, final replies, tool results, or temporary reasoning into persist/.');
-    }
-
-    lines.push(`Visible workspace roots: ${visible.join(', ')}.`);
-    lines.push(`Writable workspace roots: ${writable.join(', ')}.`);
-
-    if (profile?.run?.presentation === 'background') {
-        lines.push(`Background runs may call ${modelToolName('workspace.finish')} without committing a chat message.`);
+    if (delegation.canDelegate) {
+        for (const tool of AGENT_DELEGATION_TOOLS) {
+            allow.add(tool);
+        }
     } else {
-        lines.push(`Before calling ${modelToolName('workspace.finish')}, make at least one successful ${modelToolName('workspace.commit')} call so the user can see the final chat message.`);
+        allow.delete('agent.delegate');
+        allow.delete('agent.await');
+        if (!delegation.canHandoff) {
+            allow.delete('agent.list');
+        }
     }
-    lines.push(`Do not answer directly without finishing through ${modelToolName('workspace.finish')}.`);
 
-    return lines.join('\n');
-}
-
-function materializeDefaultProfilePrompt(profile) {
-    profile.instructions = profile.instructions || {};
-    if (profile.id === DEFAULT_PROFILE_ID && !String(profile.instructions.agentSystemPrompt || '').trim()) {
-        profile.instructions.agentSystemPrompt = buildDefaultAgentSystemPrompt(profile);
-    }
+    const preferredOrder = [
+        ...AGENT_DELEGATION_TOOLS,
+        ...KNOWN_TOOLS,
+    ];
+    profile.tools.allow = [
+        ...preferredOrder.filter((tool) => allow.has(tool)),
+        ...[...allow].filter((tool) => !preferredOrder.includes(tool)),
+    ];
 }
 
 export function defaultProfile(id = DEFAULT_PROFILE_ID) {
     const profileId = normalizeProfileId(id) || DEFAULT_PROFILE_ID;
     const profile = {
-        schemaVersion: 1,
+        schemaVersion: 2,
         kind: 'tauritavern.agentProfile',
         id: profileId,
         displayName: profileId === DEFAULT_PROFILE_ID ? tr('defaultWriter') : tr('newAgentProfile'),
@@ -193,6 +225,7 @@ export function defaultProfile(id = DEFAULT_PROFILE_ID) {
         },
         run: {
             presentation: 'foreground',
+            directRunnable: true,
             modelRetry: {
                 maxRetries: 3,
                 intervalMs: 3000,
@@ -201,8 +234,9 @@ export function defaultProfile(id = DEFAULT_PROFILE_ID) {
         context: {
             ...DEFAULT_AGENT_CONTEXT_POLICY,
         },
+        delegation: defaultDelegationPolicy(),
         instructions: {
-            agentSystemPrompt: profileId === DEFAULT_PROFILE_ID ? buildDefaultAgentSystemPrompt() : null,
+            agentSystemPrompt: null,
         },
         tools: {
             allow: [...KNOWN_TOOLS],
@@ -240,7 +274,6 @@ export function defaultProfile(id = DEFAULT_PROFILE_ID) {
             ],
         },
     };
-    materializeDefaultProfilePrompt(profile);
     return profile;
 }
 
@@ -256,10 +289,12 @@ export function normalizeProfileForSave(profile) {
     normalized.id = normalizeProfileId(normalized.id);
     normalized.displayName = String(normalized.displayName || '').trim();
     normalized.description = String(normalized.description || '').trim();
-    normalized.preset.required = Boolean(normalized.preset.required);
-    normalized.run.modelRetry.maxRetries = Number(normalized.run.modelRetry.maxRetries);
-    normalized.run.modelRetry.intervalMs = Number(normalized.run.modelRetry.intervalMs);
+    normalized.schemaVersion = 2;
+    normalized.preset = normalizePresetBinding(normalized.preset);
+    normalized.model = normalizeModelBinding(normalized.model);
+    normalized.run = normalizeRunPolicy(normalized.run);
     normalized.context = normalizeAgentContextPolicy(normalized.context);
+    normalized.delegation = normalizeDelegationPolicy(normalized.delegation);
     normalized.tools.maxRounds = Number(normalized.tools.maxRounds);
     normalized.tools.maxCallsPerRun = Number(normalized.tools.maxCallsPerRun);
     normalized.tools.toolDescriptions = normalizeToolDescriptions(normalized.tools.toolDescriptions);
@@ -270,6 +305,7 @@ export function normalizeProfileForSave(profile) {
     normalized.skills.deny = parseCsv(denyCsv);
     delete normalized.skills.visibleCsv;
     delete normalized.skills.denyCsv;
+    applyDelegationToolPolicy(normalized);
     normalized.output.artifacts = [
         {
             ...normalized.output.artifacts[0],
@@ -284,8 +320,13 @@ export function normalizeProfileForSave(profile) {
 
 export function profileForEdit(profile) {
     const draft = clone(profile);
-    materializeDefaultProfilePrompt(draft);
+    draft.schemaVersion = Number(draft.schemaVersion || 1) < 2 ? 2 : Number(draft.schemaVersion);
+    draft.preset = normalizePresetBinding(draft.preset);
+    draft.model = normalizeModelBinding(draft.model);
+    draft.run = normalizeRunPolicy(draft.run);
     draft.context = normalizeAgentContextPolicy(draft.context);
+    draft.delegation = normalizeDelegationPolicy(draft.delegation);
+    draft.delegation.allowedCallersCsv = joinCsv(draft.delegation.allowedCallers);
     draft.tools.toolDescriptions = normalizeToolDescriptions(draft.tools.toolDescriptions);
     draft.skills.visibleCsv = joinCsv(draft.skills.visible);
     draft.skills.denyCsv = joinCsv(draft.skills.deny);

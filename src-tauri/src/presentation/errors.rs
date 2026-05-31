@@ -49,6 +49,12 @@ impl From<DomainError> for CommandError {
             DomainError::InternalError(msg) => CommandError::InternalServerError(msg),
             DomainError::RateLimited { message } => CommandError::TooManyRequests(message),
             DomainError::Transient(msg) => CommandError::InternalServerError(msg),
+            DomainError::WorkspacePathIsDirectory { path } => {
+                CommandError::BadRequest(format!("Workspace path is a directory: {path}"))
+            }
+            DomainError::WorkspaceWriteConflict { kind, .. } => {
+                CommandError::BadRequest(format!("Workspace write conflict: {kind}"))
+            }
         }
     }
 }

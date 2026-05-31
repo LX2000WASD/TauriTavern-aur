@@ -3,7 +3,13 @@ import { createApp } from 'vue/dist/vue.esm-bundler.js';
 import { errorText, requireHostApi } from './host-api.js';
 import { translateAgentSystem as tr } from './i18n.js';
 import { loadSettings, patchSettings, subscribeSettings } from './settings-store.js';
-import { formatDetailFile, formatModelTurnDetail, formatPatchDiffDetail, formatRunFailureDetail } from './run-detail-format.js';
+import {
+    formatDetailFile,
+    formatModelTurnDetail,
+    formatPatchDiffDetail,
+    formatRunFailureDetail,
+    formatSubAgentTaskDetail,
+} from './run-detail-format.js';
 import {
     clampRunTimelineHeightPx,
     heightFromTopEdgeDrag,
@@ -13,20 +19,34 @@ import {
     runTimelineHeightBounds,
 } from './run-timeline-resize.js';
 import {
+    eventBelongsToInvocation,
+    eventsForInvocation,
+    isActiveTaskStatus,
+    isRootInvocation,
+    projectAgentInvocations,
+    ROOT_INVOCATION_ID,
+} from './run-invocation-projector.js';
+import {
     getActiveAgentRun,
     subscribeAgentRunEvents,
     subscribeAgentRunState,
 } from '../../../tauritavern/agent/agent-run-controller.js';
+import { retryAgentRunFailure } from '../../../tauritavern/agent/agent-run-retry.js';
 import {
     buildEventDetailTargets,
     isDisplayableRunEvent,
     timelineItemsFromEvents,
     TERMINAL_EVENT_TYPES,
 } from './run-event-presenter.js';
+import {
+    createRunTimelineEventStore,
+    RUN_EVENT_PAGE_LIMIT,
+    RUN_EVENT_TAIL_SEQ,
+} from './run-timeline-event-store.js';
+import { virtualizeTimelineItems } from './run-timeline-virtual-list.js';
 
 const MOUNT_ID = 'ttas_agent_run_timeline_mount';
-const HISTORY_LIMIT = 160;
-const MAX_RAW_EVENTS = 260;
+const HISTORY_TOP_LOAD_THRESHOLD_PX = 72;
 
 function createAgentRunTimelineApp() {
     return createApp({
@@ -38,24 +58,38 @@ function createAgentRunTimelineApp() {
                 },
                 currentRun: null,
                 activeRun: null,
+                eventStore: createRunTimelineEventStore(),
                 events: [],
-                seenEventKeys: Object.create(null),
                 terminalEvent: null,
                 collapsed: true,
                 detailsOpen: false,
                 selectedSeq: null,
                 autoStick: true,
                 loadingHistory: false,
+                loadingOlderHistory: false,
+                hasMoreBefore: false,
                 historyRequestId: 0,
                 detailLoading: false,
                 detailError: '',
                 detailSections: [],
                 detailRequestId: 0,
+                subAgentTrayExpanded: false,
+                subAgentDialogOpen: false,
+                selectedSubAgentInvocationId: '',
+                subAgentSelectedSeq: null,
+                subAgentDetailLoading: false,
+                subAgentDetailError: '',
+                subAgentDetailSections: [],
+                subAgentDetailRequestId: 0,
                 panelHeightPx: null,
                 resizing: false,
                 resizeStartY: 0,
                 resizeStartHeightPx: 0,
                 resizeBounds: null,
+                timelineScrollTop: 0,
+                timelineViewportHeight: 1,
+                subAgentTimelineScrollTop: 0,
+                subAgentTimelineViewportHeight: 1,
                 unsubscribeSettings: null,
                 unsubscribeRunState: null,
                 unsubscribeRunEvents: null,
@@ -78,6 +112,9 @@ function createAgentRunTimelineApp() {
                 if (this.terminalType === 'run_cancelled') {
                     return 'cancelled';
                 }
+                if (this.terminalType === 'run_partial_success') {
+                    return 'partial';
+                }
                 if (this.terminalType === 'run_completed') {
                     return 'completed';
                 }
@@ -92,8 +129,20 @@ function createAgentRunTimelineApp() {
                 }
                 return this.detailsOpen ? 'details' : 'events';
             },
+            runProjection() {
+                return projectAgentInvocations(this.events);
+            },
             displayItems() {
-                return timelineItemsFromEvents(this.events).slice(-90);
+                return timelineItemsFromEvents(this.events, {
+                    invocationId: ROOT_INVOCATION_ID,
+                });
+            },
+            virtualDisplayItems() {
+                return virtualizeTimelineItems(
+                    this.displayItems,
+                    this.timelineScrollTop,
+                    this.timelineViewportHeight,
+                );
             },
             latestDisplayItem() {
                 return this.displayItems[this.displayItems.length - 1] || null;
@@ -116,6 +165,9 @@ function createAgentRunTimelineApp() {
                 }
                 if (this.terminalType === 'run_cancelled') {
                     return tr('timelineCancelled');
+                }
+                if (this.terminalType === 'run_partial_success') {
+                    return tr('timelinePartialSuccess');
                 }
                 if (this.terminalType === 'run_completed') {
                     return tr('timelineCompleted');
@@ -146,6 +198,81 @@ function createAgentRunTimelineApp() {
             navItems() {
                 return this.displayItems.slice(-24);
             },
+            subAgentTasks() {
+                return this.runProjection.subAgentTasks;
+            },
+            hasSubAgentTasks() {
+                return this.subAgentTasks.length > 0;
+            },
+            subAgentTrayTitle() {
+                const running = this.runProjection.runningSubAgentCount;
+                const failed = this.runProjection.failedSubAgentCount;
+                if (running > 0) {
+                    return tr('timelineSubAgentsRunning', { count: running });
+                }
+                if (failed > 0) {
+                    return tr('timelineSubAgentsFailed', { count: failed });
+                }
+                return tr('timelineSubAgentsCompleted', { count: this.runProjection.terminalSubAgentCount });
+            },
+            selectedSubAgentTask() {
+                return this.subAgentTasks.find((task) => task.childInvocationId === this.selectedSubAgentInvocationId) || null;
+            },
+            subAgentDialogTitle() {
+                return this.selectedSubAgentTask?.displayName || tr('subAgent');
+            },
+            subAgentDialogSubtitle() {
+                const task = this.selectedSubAgentTask;
+                if (!task) {
+                    return '';
+                }
+                return [this.subAgentStatusLabel(task.status), task.workspaceKey].filter(Boolean).join(' | ');
+            },
+            subAgentEvents() {
+                if (!this.selectedSubAgentInvocationId) {
+                    return [];
+                }
+                return eventsForInvocation(this.events, this.selectedSubAgentInvocationId);
+            },
+            subAgentDisplayItems() {
+                if (!this.selectedSubAgentInvocationId) {
+                    return [];
+                }
+                return timelineItemsFromEvents(this.subAgentEvents, {
+                    invocationId: this.selectedSubAgentInvocationId,
+                });
+            },
+            virtualSubAgentDisplayItems() {
+                return virtualizeTimelineItems(
+                    this.subAgentDisplayItems,
+                    this.subAgentTimelineScrollTop,
+                    this.subAgentTimelineViewportHeight,
+                );
+            },
+            selectedSubAgentItem() {
+                if (this.subAgentSelectedSeq != null) {
+                    const selected = this.subAgentDisplayItems.find((item) => item.seq === this.subAgentSelectedSeq);
+                    if (selected) {
+                        return selected;
+                    }
+                }
+                return this.subAgentDisplayItems[this.subAgentDisplayItems.length - 1] || null;
+            },
+            subAgentDetailTitle() {
+                return this.selectedSubAgentItem ? this.itemTitle(this.selectedSubAgentItem) : tr('timelineDetails');
+            },
+            subAgentDetailTargets() {
+                if (!this.selectedSubAgentItem) {
+                    return [];
+                }
+                return buildEventDetailTargets(this.selectedSubAgentItem, this.subAgentEvents);
+            },
+            subAgentHasDetails() {
+                return this.subAgentDetailTargets.length > 0;
+            },
+            subAgentNavItems() {
+                return this.subAgentDisplayItems.slice(-20);
+            },
             panelStyle() {
                 if (this.panelHeightPx == null) {
                     return {};
@@ -166,6 +293,20 @@ function createAgentRunTimelineApp() {
                     void this.loadDetails();
                 }
             },
+            subAgentSelectedSeq() {
+                if (this.subAgentDialogOpen) {
+                    void this.loadSubAgentDetails();
+                }
+            },
+            selectedSubAgentInvocationId() {
+                this.subAgentSelectedSeq = null;
+                this.subAgentDetailSections = [];
+                this.subAgentDetailError = '';
+                this.subAgentTimelineScrollTop = 0;
+                if (this.subAgentDialogOpen) {
+                    void this.loadSubAgentDetails();
+                }
+            },
         },
         async mounted() {
             this.applySettings(await loadSettings());
@@ -182,6 +323,7 @@ function createAgentRunTimelineApp() {
         },
         unmounted() {
             this.stopResize(false);
+            this.closeSubAgentDialog(false);
             this.unsubscribeSettings?.();
             this.unsubscribeRunState?.();
             this.unsubscribeRunEvents?.();
@@ -205,14 +347,24 @@ function createAgentRunTimelineApp() {
             },
             async startTrackingRun(run) {
                 this.currentRun = run;
+                this.eventStore = createRunTimelineEventStore();
                 this.events = [];
-                this.seenEventKeys = Object.create(null);
                 this.terminalEvent = null;
                 this.selectedSeq = null;
                 this.collapsed = true;
                 this.detailsOpen = false;
+                this.loadingOlderHistory = false;
+                this.hasMoreBefore = false;
+                this.timelineScrollTop = 0;
+                this.subAgentTimelineScrollTop = 0;
+                this.subAgentTrayExpanded = false;
+                this.subAgentDialogOpen = false;
+                this.selectedSubAgentInvocationId = '';
+                this.subAgentSelectedSeq = null;
                 this.detailSections = [];
                 this.detailError = '';
+                this.subAgentDetailSections = [];
+                this.subAgentDetailError = '';
                 await this.loadRunHistory(run.runId);
             },
             async loadRunHistory(runId) {
@@ -221,15 +373,20 @@ function createAgentRunTimelineApp() {
                 try {
                     const result = await requireHostApi('agent').readEvents({
                         runId,
-                        afterSeq: 0,
-                        limit: HISTORY_LIMIT,
+                        beforeSeq: RUN_EVENT_TAIL_SEQ,
+                        limit: RUN_EVENT_PAGE_LIMIT,
                     });
                     if (requestId !== this.historyRequestId) {
                         return;
                     }
-                    for (const event of Array.isArray(result?.events) ? result.events : []) {
-                        this.receiveRunEvent(event);
-                    }
+                    const events = Array.isArray(result?.events) ? result.events : [];
+                    this.receiveRunEvents(events);
+                    this.hasMoreBefore = events.length >= RUN_EVENT_PAGE_LIMIT
+                        && Number(this.eventStore.oldestSeq() || 0) > 1;
+                    this.$nextTick(() => {
+                        this.measureTimelineViewport();
+                        this.stickTimelineToBottom();
+                    });
                 } catch (error) {
                     console.error('[AgentSystem] Failed to load Agent run events', error);
                     window.toastr?.error?.(errorText(error));
@@ -239,7 +396,57 @@ function createAgentRunTimelineApp() {
                     }
                 }
             },
-            receiveRunEvent(event) {
+            async loadOlderRunHistory() {
+                if (this.loadingHistory || this.loadingOlderHistory || !this.hasMoreBefore || !this.currentRun?.runId) {
+                    return;
+                }
+                const beforeSeq = this.eventStore.oldestSeq();
+                if (beforeSeq == null || beforeSeq <= 1) {
+                    this.hasMoreBefore = false;
+                    return;
+                }
+
+                const requestId = ++this.historyRequestId;
+                this.loadingOlderHistory = true;
+                const scroller = this.$refs.timelineScroller;
+                const previousScrollHeight = scroller instanceof HTMLElement ? scroller.scrollHeight : 0;
+                const previousScrollTop = scroller instanceof HTMLElement ? scroller.scrollTop : 0;
+                try {
+                    const result = await requireHostApi('agent').readEvents({
+                        runId: this.currentRun.runId,
+                        beforeSeq,
+                        limit: RUN_EVENT_PAGE_LIMIT,
+                    });
+                    if (requestId !== this.historyRequestId) {
+                        return;
+                    }
+                    const events = Array.isArray(result?.events) ? result.events : [];
+                    this.receiveRunEvents(events);
+                    this.hasMoreBefore = events.length >= RUN_EVENT_PAGE_LIMIT
+                        && Number(this.eventStore.oldestSeq() || 0) > 1;
+                    this.$nextTick(() => {
+                        if (scroller instanceof HTMLElement) {
+                            const delta = scroller.scrollHeight - previousScrollHeight;
+                            scroller.scrollTop = previousScrollTop + Math.max(0, delta);
+                            this.timelineScrollTop = scroller.scrollTop;
+                        }
+                    });
+                } catch (error) {
+                    console.error('[AgentSystem] Failed to load older Agent run events', error);
+                    window.toastr?.error?.(errorText(error));
+                } finally {
+                    if (requestId === this.historyRequestId) {
+                        this.loadingOlderHistory = false;
+                    }
+                }
+            },
+            receiveRunEvents(events) {
+                for (const event of events) {
+                    this.receiveRunEvent(event, { skipStick: true });
+                }
+                this.$nextTick(() => this.stickToBottomIfNeeded());
+            },
+            receiveRunEvent(event, options = {}) {
                 if (!event?.runId) {
                     return;
                 }
@@ -250,26 +457,62 @@ function createAgentRunTimelineApp() {
                     return;
                 }
 
-                const key = this.eventKey(event);
-                if (this.seenEventKeys[key]) {
+                if (!this.eventStore.add(event)) {
                     return;
                 }
-                this.seenEventKeys[key] = true;
-                this.events.push(event);
-                this.events.sort((a, b) => Number(a?.seq || 0) - Number(b?.seq || 0));
-                if (this.events.length > MAX_RAW_EVENTS) {
-                    this.events.splice(0, this.events.length - MAX_RAW_EVENTS);
-                }
+                this.events = this.eventStore.events();
                 if (TERMINAL_EVENT_TYPES.includes(event.type)) {
                     this.terminalEvent = event;
+                    if (event.type === 'run_failed' && event?.payload?.userRetryable === true) {
+                        this.revealUserRetryableFailure(event);
+                    }
                 }
                 if (this.detailsOpen && this.selectedSeq == null && isDisplayableRunEvent(event)) {
                     void this.loadDetails();
                 }
-                this.$nextTick(() => this.stickToBottomIfNeeded());
+                if (this.subAgentDialogOpen
+                    && this.subAgentSelectedSeq == null
+                    && this.selectedSubAgentInvocationId
+                    && (isDisplayableRunEvent(event) || event.type === 'model_completed')
+                    && eventBelongsToInvocation(event, this.selectedSubAgentInvocationId)) {
+                    void this.loadSubAgentDetails();
+                }
+                if (!options.skipStick) {
+                    this.$nextTick(() => this.stickToBottomIfNeeded());
+                }
             },
-            eventKey(event) {
-                return event?.id ? `id:${event.id}` : `seq:${event?.runId || ''}:${event?.seq || 0}`;
+            revealUserRetryableFailure(event) {
+                this.collapsed = false;
+                this.selectedSeq = Number(event?.seq || 0) || this.selectedSeq;
+                this.detailsOpen = true;
+                this.$nextTick(() => {
+                    const pages = this.$refs.pages;
+                    if (pages instanceof HTMLElement) {
+                        pages.scrollTo({ left: pages.clientWidth, behavior: 'smooth' });
+                    }
+                });
+            },
+            async invokeDetailAction(action) {
+                if (!action) {
+                    return;
+                }
+                if (action.kind === 'openSubAgent') {
+                    this.openSubAgent(action.invocationId);
+                    return;
+                }
+                if (action.kind !== 'retry') {
+                    return;
+                }
+                try {
+                    await retryAgentRunFailure({
+                        run: this.currentRun,
+                        events: this.events,
+                        terminalEvent: this.terminalEvent,
+                    });
+                } catch (error) {
+                    console.error('[AgentSystem] Failed to retry Agent run', error);
+                    window.toastr?.error?.(errorText(error), tr('agentSystem'));
+                }
             },
             itemTitle(item) {
                 return tr(item.titleKey, item.titleParams || {});
@@ -296,6 +539,10 @@ function createAgentRunTimelineApp() {
                         return tr('timelineOpFail');
                     case 'cancel':
                         return tr('timelineOpCancel');
+                    case 'model':
+                        return tr('timelineOpModel');
+                    case 'subagent':
+                        return tr('timelineOpSubAgent');
                     default:
                         break;
                 }
@@ -315,6 +562,9 @@ function createAgentRunTimelineApp() {
                 }
                 if (type === 'run_completed') {
                     return tr('timelineOpDone');
+                }
+                if (type === 'run_partial_success') {
+                    return tr('timelineOpPartial');
                 }
                 if (type === 'run_failed' || type === 'tool_call_failed' || type === 'chat_commit_failed') {
                     return tr('timelineOpFail');
@@ -369,8 +619,98 @@ function createAgentRunTimelineApp() {
                     void this.loadDetails();
                 }
             },
+            toggleSubAgentTray() {
+                this.subAgentTrayExpanded = !this.subAgentTrayExpanded;
+            },
+            subAgentStatusLabel(status) {
+                switch (String(status || '')) {
+                    case 'queued':
+                        return tr('timelineStatusQueued');
+                    case 'running':
+                        return tr('timelineStatusRunning');
+                    case 'completed':
+                        return tr('timelineStatusCompleted');
+                    case 'failed':
+                        return tr('timelineStatusFailed');
+                    case 'cancelled':
+                        return tr('timelineStatusCancelled');
+                    default:
+                        return String(status || '');
+                }
+            },
+            subAgentTaskStyle(task) {
+                return {
+                    '--ttas-subagent-color': task.color,
+                };
+            },
+            subAgentTaskTone(task) {
+                if (task.status === 'failed') {
+                    return 'failed';
+                }
+                if (task.status === 'cancelled') {
+                    return 'cancelled';
+                }
+                if (task.status === 'completed') {
+                    return 'completed';
+                }
+                return isActiveTaskStatus(task.status) ? 'running' : 'queued';
+            },
+            selectSubAgentTask(task) {
+                if (!task?.childInvocationId) {
+                    return;
+                }
+                this.openSubAgent(task.childInvocationId);
+            },
+            openSubAgent(invocationId) {
+                const normalized = String(invocationId || '').trim();
+                if (!normalized) {
+                    throw new Error('SubAgent invocationId is required.');
+                }
+                if (typeof HTMLDialogElement === 'undefined') {
+                    throw new Error(tr('subAgentDialogUnsupported'));
+                }
+
+                this.selectedSubAgentInvocationId = normalized;
+                this.subAgentDialogOpen = true;
+                this.$nextTick(() => {
+                    const dialog = this.$refs.subAgentDialog;
+                    if (!(dialog instanceof HTMLDialogElement) || typeof dialog.showModal !== 'function') {
+                        throw new Error(tr('subAgentDialogUnsupported'));
+                    }
+                    if (!dialog.open) {
+                        dialog.showModal();
+                    }
+                    this.measureTimelineViewport();
+                });
+            },
+            closeSubAgentDialog(reset = true) {
+                const dialog = this.$refs.subAgentDialog;
+                if (dialog instanceof HTMLDialogElement && dialog.open) {
+                    dialog.close();
+                    return;
+                }
+                if (reset) {
+                    this.onSubAgentDialogClosed();
+                }
+            },
+            onSubAgentDialogClosed() {
+                this.subAgentDialogOpen = false;
+                this.selectedSubAgentInvocationId = '';
+                this.subAgentSelectedSeq = null;
+                this.subAgentDetailSections = [];
+                this.subAgentDetailError = '';
+            },
+            selectSubAgentItem(item) {
+                this.subAgentSelectedSeq = item.seq;
+            },
             toggleCollapsed() {
                 this.collapsed = !this.collapsed;
+                if (!this.collapsed) {
+                    this.$nextTick(() => {
+                        this.measureTimelineViewport();
+                        this.stickToBottomIfNeeded();
+                    });
+                }
             },
             openDetails() {
                 if (!this.selectedHasDetails) {
@@ -405,8 +745,41 @@ function createAgentRunTimelineApp() {
                 if (!(scroller instanceof HTMLElement)) {
                     return;
                 }
+                this.timelineScrollTop = scroller.scrollTop;
+                this.timelineViewportHeight = Math.max(1, scroller.clientHeight);
                 const remaining = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop;
                 this.autoStick = remaining < 18;
+                if (scroller.scrollTop <= HISTORY_TOP_LOAD_THRESHOLD_PX) {
+                    void this.loadOlderRunHistory();
+                }
+            },
+            onSubAgentTimelineScroll() {
+                const scroller = this.$refs.subAgentTimelineScroller;
+                if (!(scroller instanceof HTMLElement)) {
+                    return;
+                }
+                this.subAgentTimelineScrollTop = scroller.scrollTop;
+                this.subAgentTimelineViewportHeight = Math.max(1, scroller.clientHeight);
+            },
+            measureTimelineViewport() {
+                const scroller = this.$refs.timelineScroller;
+                if (scroller instanceof HTMLElement) {
+                    this.timelineScrollTop = scroller.scrollTop;
+                    this.timelineViewportHeight = Math.max(1, scroller.clientHeight);
+                }
+                const subAgentScroller = this.$refs.subAgentTimelineScroller;
+                if (subAgentScroller instanceof HTMLElement) {
+                    this.subAgentTimelineScrollTop = subAgentScroller.scrollTop;
+                    this.subAgentTimelineViewportHeight = Math.max(1, subAgentScroller.clientHeight);
+                }
+            },
+            stickTimelineToBottom() {
+                const scroller = this.$refs.timelineScroller;
+                if (scroller instanceof HTMLElement) {
+                    scroller.scrollTop = scroller.scrollHeight;
+                    this.timelineScrollTop = scroller.scrollTop;
+                    this.timelineViewportHeight = Math.max(1, scroller.clientHeight);
+                }
             },
             stickToBottomIfNeeded() {
                 if (!this.autoStick || this.collapsed) {
@@ -415,6 +788,8 @@ function createAgentRunTimelineApp() {
                 const scroller = this.$refs.timelineScroller;
                 if (scroller instanceof HTMLElement) {
                     scroller.scrollTop = scroller.scrollHeight;
+                    this.timelineScrollTop = scroller.scrollTop;
+                    this.timelineViewportHeight = Math.max(1, scroller.clientHeight);
                 }
             },
             async loadDetails() {
@@ -432,7 +807,7 @@ function createAgentRunTimelineApp() {
                     const targets = this.selectedDetailTargets;
                     const sections = [];
                     for (const target of targets) {
-                        sections.push(await this.readDetailFile(target));
+                        sections.push(await this.readDetailTarget(target));
                     }
                     if (requestId === this.detailRequestId) {
                         this.detailSections = sections;
@@ -448,11 +823,50 @@ function createAgentRunTimelineApp() {
                     }
                 }
             },
-            async readDetailFile(target) {
+            async loadSubAgentDetails() {
+                const item = this.selectedSubAgentItem;
+                if (!item || !this.currentRun?.runId) {
+                    this.subAgentDetailSections = [];
+                    this.subAgentDetailError = '';
+                    return;
+                }
+
+                const requestId = ++this.subAgentDetailRequestId;
+                this.subAgentDetailLoading = true;
+                this.subAgentDetailError = '';
+                try {
+                    const sections = [];
+                    for (const target of this.subAgentDetailTargets) {
+                        sections.push(await this.readDetailTarget(target));
+                    }
+                    if (requestId === this.subAgentDetailRequestId) {
+                        this.subAgentDetailSections = sections;
+                    }
+                } catch (error) {
+                    if (requestId === this.subAgentDetailRequestId) {
+                        this.subAgentDetailError = errorText(error);
+                        this.subAgentDetailSections = [];
+                    }
+                } finally {
+                    if (requestId === this.subAgentDetailRequestId) {
+                        this.subAgentDetailLoading = false;
+                    }
+                }
+            },
+            async readDetailTarget(target) {
+                if (target.type === 'subAgentTask') {
+                    return formatSubAgentTaskDetail(target);
+                }
                 if (target.type === 'modelTurn' || target.type === 'modelReasoning') {
-                    const turn = await requireHostApi('agent').readModelTurn({
+                    const input = {
                         runId: this.currentRun.runId,
                         round: target.round,
+                    };
+                    if (target.invocationId && !isRootInvocation(target.invocationId)) {
+                        input.invocationId = target.invocationId;
+                    }
+                    const turn = await requireHostApi('agent').readModelTurn({
+                        ...input,
                     });
                     return formatModelTurnDetail(target, turn);
                 }
@@ -607,6 +1021,7 @@ function createAgentRunTimelineApp() {
                     'is-details-open': detailsOpen,
                     'is-terminal': terminalType,
                     'is-error': terminalType === 'run_failed',
+                    'is-warning': terminalType === 'run_partial_success',
                     'is-resizing': resizing,
                 }"
                 :data-ttas-status="panelStatus"
@@ -672,9 +1087,23 @@ function createAgentRunTimelineApp() {
                                     <i class="fa-solid fa-circle-dot"></i>
                                     <span>{{ emptyTimelineText }}</span>
                                 </div>
-                                <ol v-else class="ttas-run-events">
+                                <ol v-else class="ttas-run-events is-windowed">
                                     <li
-                                        v-for="item in displayItems"
+                                        v-if="loadingOlderHistory"
+                                        class="ttas-run-event-loader"
+                                        aria-live="polite"
+                                    >
+                                        <i class="fa-solid fa-spinner fa-spin"></i>
+                                        <span>{{ tr('timelineLoading') }}</span>
+                                    </li>
+                                    <li
+                                        v-if="virtualDisplayItems.topPadding > 0"
+                                        class="ttas-run-event-spacer"
+                                        :style="{ height: virtualDisplayItems.topPadding + 'px' }"
+                                        aria-hidden="true"
+                                    ></li>
+                                    <li
+                                        v-for="item in virtualDisplayItems.items"
                                         :key="item.id"
                                         class="ttas-run-event"
                                         :data-ttas-kind="item.kind"
@@ -707,8 +1136,58 @@ function createAgentRunTimelineApp() {
                                             </span>
                                         </button>
                                     </li>
+                                    <li
+                                        v-if="virtualDisplayItems.bottomPadding > 0"
+                                        class="ttas-run-event-spacer"
+                                        :style="{ height: virtualDisplayItems.bottomPadding + 'px' }"
+                                        aria-hidden="true"
+                                    ></li>
                                 </ol>
                             </div>
+                            <aside
+                                v-if="hasSubAgentTasks"
+                                class="ttas-subagent-tray"
+                                :class="{ 'is-expanded': subAgentTrayExpanded }"
+                            >
+                                <button
+                                    type="button"
+                                    class="ttas-subagent-tray-toggle"
+                                    :aria-expanded="String(subAgentTrayExpanded)"
+                                    :title="subAgentTrayExpanded ? tr('timelineCollapseSubAgents') : tr('timelineExpandSubAgents')"
+                                    @click="toggleSubAgentTray"
+                                >
+                                    <span class="ttas-subagent-stack" aria-hidden="true">
+                                        <i
+                                            v-for="task in subAgentTasks.slice(0, 4)"
+                                            :key="'dot-' + task.taskId"
+                                            :style="subAgentTaskStyle(task)"
+                                        ></i>
+                                    </span>
+                                    <strong>{{ subAgentTrayTitle }}</strong>
+                                    <i class="fa-solid" :class="subAgentTrayExpanded ? 'fa-chevron-down' : 'fa-chevron-up'" aria-hidden="true"></i>
+                                </button>
+                                <div v-if="subAgentTrayExpanded" class="ttas-subagent-list">
+                                    <button
+                                        v-for="task in subAgentTasks"
+                                        :key="task.taskId"
+                                        type="button"
+                                        class="ttas-subagent-item"
+                                        :data-ttas-status="subAgentTaskTone(task)"
+                                        :style="subAgentTaskStyle(task)"
+                                        @click="selectSubAgentTask(task)"
+                                    >
+                                        <span class="ttas-subagent-color" aria-hidden="true"></span>
+                                        <span class="ttas-subagent-copy">
+                                            <strong>{{ task.displayName }}</strong>
+                                            <small>{{ subAgentStatusLabel(task.status) }}</small>
+                                        </span>
+                                        <span class="ttas-subagent-open">
+                                            <i class="fa-solid fa-up-right-from-square" aria-hidden="true"></i>
+                                            <span>{{ tr('timelineOpenSubAgent') }}</span>
+                                        </span>
+                                    </button>
+                                </div>
+                            </aside>
                         </section>
 
                         <section class="ttas-run-page ttas-run-page-details" :aria-label="tr('timelineDetails')">
@@ -765,6 +1244,20 @@ function createAgentRunTimelineApp() {
                                         <strong>{{ tr(section.labelKey) }}</strong>
                                         <small v-if="section.path">{{ section.path }}</small>
                                     </div>
+                                    <div v-if="section.actions && section.actions.length" class="ttas-run-detail-actions">
+                                        <button
+                                            v-for="action in section.actions"
+                                            :key="action.kind"
+                                            type="button"
+                                            class="menu_button ttas-run-detail-action"
+                                            :data-ttas-action="action.kind"
+                                            :title="action.hintKey ? tr(action.hintKey) : tr(action.labelKey)"
+                                            @click.stop="invokeDetailAction(action)"
+                                        >
+                                            <i v-if="action.icon" class="fa-solid" :class="action.icon" aria-hidden="true"></i>
+                                            <span>{{ tr(action.labelKey) }}</span>
+                                        </button>
+                                    </div>
                                     <div v-if="section.fields && section.fields.length" class="ttas-run-detail-fields">
                                         <span v-for="field in section.fields" :key="field.label">
                                             <b>{{ field.label }}</b>
@@ -810,6 +1303,189 @@ function createAgentRunTimelineApp() {
                         </section>
                     </div>
                 </div>
+                <dialog
+                    ref="subAgentDialog"
+                    class="ttas-dialog ttas-subagent-dialog"
+                    data-tt-mobile-surface="fullscreen-window"
+                    @cancel.prevent="closeSubAgentDialog"
+                    @close="onSubAgentDialogClosed"
+                >
+                    <div class="ttas-subagent-panel">
+                        <header class="ttas-subagent-titlebar">
+                            <div class="ttas-subagent-title">
+                                <span
+                                    class="ttas-subagent-title-dot"
+                                    :style="selectedSubAgentTask ? subAgentTaskStyle(selectedSubAgentTask) : {}"
+                                    aria-hidden="true"
+                                ></span>
+                                <div>
+                                    <strong>{{ subAgentDialogTitle }}</strong>
+                                    <small>{{ subAgentDialogSubtitle }}</small>
+                                </div>
+                            </div>
+                            <button
+                                type="button"
+                                class="menu_button menu_button_icon ttas-run-icon-button"
+                                :title="tr('close')"
+                                :aria-label="tr('close')"
+                                @click="closeSubAgentDialog"
+                            >
+                                <i class="fa-solid fa-xmark"></i>
+                            </button>
+                        </header>
+                        <div class="ttas-subagent-body">
+                            <section
+                                ref="subAgentTimelineScroller"
+                                class="ttas-subagent-timeline"
+                                :aria-label="tr('timelineSubAgentTimeline')"
+                                @scroll.passive="onSubAgentTimelineScroll"
+                            >
+                                <div v-if="subAgentDisplayItems.length === 0" class="ttas-run-empty">
+                                    <i class="fa-solid fa-circle-dot"></i>
+                                    <span>{{ tr('timelineNoEvents') }}</span>
+                                </div>
+                                <ol v-else class="ttas-run-events ttas-subagent-events is-windowed">
+                                    <li
+                                        v-if="virtualSubAgentDisplayItems.topPadding > 0"
+                                        class="ttas-run-event-spacer"
+                                        :style="{ height: virtualSubAgentDisplayItems.topPadding + 'px' }"
+                                        aria-hidden="true"
+                                    ></li>
+                                    <li
+                                        v-for="item in virtualSubAgentDisplayItems.items"
+                                        :key="'subagent-' + item.id"
+                                        class="ttas-run-event"
+                                        :data-ttas-kind="item.kind"
+                                        :class="[
+                                            'tone-' + item.tone,
+                                            'kind-' + item.kind,
+                                            {
+                                                'is-selected': selectedSubAgentItem && selectedSubAgentItem.seq === item.seq,
+                                            },
+                                        ]"
+                                    >
+                                        <button type="button" @click="selectSubAgentItem(item)">
+                                            <span class="ttas-run-event-icon" aria-hidden="true">
+                                                <i class="fa-solid" :class="item.icon"></i>
+                                            </span>
+                                            <span class="ttas-run-event-copy">
+                                                <span class="ttas-run-event-title">{{ itemTitle(item) }}</span>
+                                                <small v-if="item.summary">{{ item.summary }}</small>
+                                            </span>
+                                            <span class="ttas-run-event-meta">
+                                                <em>{{ itemShortLabel(item) }}</em>
+                                                <time v-if="itemTime(item)">{{ itemTime(item) }}</time>
+                                            </span>
+                                        </button>
+                                    </li>
+                                    <li
+                                        v-if="virtualSubAgentDisplayItems.bottomPadding > 0"
+                                        class="ttas-run-event-spacer"
+                                        :style="{ height: virtualSubAgentDisplayItems.bottomPadding + 'px' }"
+                                        aria-hidden="true"
+                                    ></li>
+                                </ol>
+                            </section>
+                            <section class="ttas-subagent-detail" :aria-label="tr('timelineDetails')">
+                                <div class="ttas-run-detail-head">
+                                    <div>
+                                        <strong>{{ subAgentDetailTitle }}</strong>
+                                        <small v-if="selectedSubAgentItem">{{ selectedSubAgentItem.type }}</small>
+                                    </div>
+                                </div>
+                                <div v-if="subAgentNavItems.length > 1" class="ttas-run-detail-nav">
+                                    <div class="ttas-run-nav-list">
+                                        <button
+                                            v-for="item in subAgentNavItems"
+                                            :key="'sub-nav-' + item.id"
+                                            type="button"
+                                            :class="{ 'is-selected': selectedSubAgentItem && selectedSubAgentItem.seq === item.seq }"
+                                            :title="itemTitle(item)"
+                                            @click.stop="selectSubAgentItem(item)"
+                                        >
+                                            <i aria-hidden="true"></i>
+                                            <span>{{ itemShortLabel(item) }}</span>
+                                        </button>
+                                    </div>
+                                </div>
+                                <div class="ttas-run-detail-scroll">
+                                    <div v-if="subAgentDetailLoading" class="ttas-run-empty">
+                                        <i class="fa-solid fa-spinner fa-spin"></i>
+                                        <span>{{ tr('timelineLoadingDetails') }}</span>
+                                    </div>
+                                    <div v-else-if="subAgentDetailError" class="ttas-run-detail-error">
+                                        <i class="fa-solid fa-triangle-exclamation"></i>
+                                        <span>{{ subAgentDetailError }}</span>
+                                    </div>
+                                    <div v-else-if="subAgentDetailSections.length === 0" class="ttas-run-empty">
+                                        <i class="fa-solid fa-file-circle-question"></i>
+                                        <span>{{ tr('timelineDetailEmpty') }}</span>
+                                    </div>
+                                    <article v-for="(section, index) in subAgentDetailSections" :key="'sub-section-' + index" class="ttas-run-detail-section">
+                                        <div class="ttas-run-detail-section-head">
+                                            <strong>{{ tr(section.labelKey) }}</strong>
+                                            <small v-if="section.path">{{ section.path }}</small>
+                                        </div>
+                                        <div v-if="section.actions && section.actions.length" class="ttas-run-detail-actions">
+                                            <button
+                                                v-for="action in section.actions"
+                                                :key="action.kind"
+                                                type="button"
+                                                class="menu_button ttas-run-detail-action"
+                                                :data-ttas-action="action.kind"
+                                                :title="action.hintKey ? tr(action.hintKey) : tr(action.labelKey)"
+                                                @click.stop="invokeDetailAction(action)"
+                                            >
+                                                <i v-if="action.icon" class="fa-solid" :class="action.icon" aria-hidden="true"></i>
+                                                <span>{{ tr(action.labelKey) }}</span>
+                                            </button>
+                                        </div>
+                                        <div v-if="section.fields && section.fields.length" class="ttas-run-detail-fields">
+                                            <span v-for="field in section.fields" :key="field.label">
+                                                <b>{{ field.label }}</b>
+                                                <em>{{ field.value }}</em>
+                                            </span>
+                                        </div>
+                                        <div v-if="section.blocks && section.blocks.length" class="ttas-run-detail-blocks">
+                                            <details
+                                                v-for="(block, blockIndex) in section.blocks"
+                                                :key="blockIndex"
+                                                class="ttas-run-detail-block"
+                                                :class="'kind-' + (block.kind || 'text')"
+                                                :data-ttas-block-kind="block.kind || 'text'"
+                                                :open="block.defaultOpen !== false"
+                                            >
+                                                <summary class="ttas-run-detail-block-head">
+                                                    <strong>{{ block.labelKey ? tr(block.labelKey) : block.label }}</strong>
+                                                    <span class="ttas-run-detail-block-badges">
+                                                        <small v-if="block.meta">{{ block.meta }}</small>
+                                                        <small v-if="block.truncated">{{ tr('timelineTruncated') }}</small>
+                                                        <i class="fa-solid fa-chevron-down" aria-hidden="true"></i>
+                                                    </span>
+                                                </summary>
+                                                <div v-if="block.kind === 'diff'" class="ttas-run-diff" role="table">
+                                                    <div
+                                                        v-for="(row, rowIndex) in block.rows"
+                                                        :key="rowIndex"
+                                                        class="ttas-run-diff-row"
+                                                        :data-ttas-diff-row="row.type"
+                                                        role="row"
+                                                    >
+                                                        <span class="ttas-run-diff-gutter" role="cell">{{ row.oldLine || '' }}</span>
+                                                        <span class="ttas-run-diff-gutter" role="cell">{{ row.newLine || '' }}</span>
+                                                        <span class="ttas-run-diff-marker" role="cell">{{ row.marker }}</span>
+                                                        <code class="ttas-run-diff-code" role="cell">{{ row.text }}</code>
+                                                    </div>
+                                                </div>
+                                                <pre v-else>{{ block.text }}</pre>
+                                            </details>
+                                        </div>
+                                    </article>
+                                </div>
+                            </section>
+                        </div>
+                    </div>
+                </dialog>
             </section>
         `,
     });
