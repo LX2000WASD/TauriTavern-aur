@@ -124,22 +124,33 @@
                 setTimeout(waitForTauri, 200);
             }
         })();
-        // Resize cursor feedback for undecorated window (Tauri upstream bug workaround)
+        // Resize for undecorated window: cursor feedback + drag-to-resize
         (function() {
             var BORDER = 8;
-            document.addEventListener('mousemove', function(e) {
-                var x = e.clientX, y = e.clientY;
+            function getResizeDir(x, y) {
                 var w = window.innerWidth, h = window.innerHeight;
                 var l = x < BORDER, r = x > w - BORDER, t = y < BORDER, b = y > h - BORDER;
-                if (t && l) document.body.style.cursor = 'nw-resize';
-                else if (t && r) document.body.style.cursor = 'ne-resize';
-                else if (b && l) document.body.style.cursor = 'sw-resize';
-                else if (b && r) document.body.style.cursor = 'se-resize';
-                else if (l) document.body.style.cursor = 'w-resize';
-                else if (r) document.body.style.cursor = 'e-resize';
-                else if (t) document.body.style.cursor = 'n-resize';
-                else if (b) document.body.style.cursor = 's-resize';
-                else document.body.style.cursor = '';
+                if (t && l) return 'NorthWest';
+                if (t && r) return 'NorthEast';
+                if (b && l) return 'SouthWest';
+                if (b && r) return 'SouthEast';
+                if (t) return 'North';
+                if (b) return 'South';
+                if (l) return 'West';
+                if (r) return 'East';
+                return null;
+            }
+            var cursorMap = { NorthWest:'nw-resize', NorthEast:'ne-resize', SouthWest:'sw-resize', SouthEast:'se-resize', North:'n-resize', South:'s-resize', West:'w-resize', East:'e-resize' };
+            document.addEventListener('mousemove', function(e) {
+                var dir = getResizeDir(e.clientX, e.clientY);
+                document.body.style.cursor = dir ? cursorMap[dir] : '';
+            });
+            document.addEventListener('mousedown', function(e) {
+                var dir = getResizeDir(e.clientX, e.clientY);
+                if (dir && window.__TAURI__ && window.__TAURI__.window) {
+                    e.preventDefault();
+                    window.__TAURI__.window.getCurrentWindow().startResizeDragging(dir);
+                }
             });
         })();
     </script>
