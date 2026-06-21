@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "TauriTavern",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "identifier": "com.tauritavern.client",
   "build": {
     "frontendDist": "../src",
@@ -57,6 +57,34 @@
     "resources": {
       "../default/": "default/",
       "../src/scripts/templates/": "frontend-templates/"
+    },
+    "linux": {
+      "appimage": {
+        "bundleMediaFramework": true,
+        "files": {
+          "/usr/share/metainfo/com.tauritavern.client.metainfo.xml": "bundle/linux/com.tauritavern.client.metainfo.xml"
+        }
+      },
+      "deb": {
+        "depends": [
+          "gstreamer1.0-plugins-base",
+          "gstreamer1.0-plugins-good"
+        ],
+        "desktopTemplate": "bundle/linux/TauriTavern.desktop",
+        "files": {
+          "/usr/share/metainfo/com.tauritavern.client.metainfo.xml": "bundle/linux/com.tauritavern.client.metainfo.xml"
+        }
+      },
+      "rpm": {
+        "depends": [
+          "gstreamer1(element-appsink)()(64bit)",
+          "gstreamer1(element-autoaudiosink)()(64bit)"
+        ],
+        "desktopTemplate": "bundle/linux/TauriTavern.desktop",
+        "files": {
+          "/usr/share/metainfo/com.tauritavern.client.metainfo.xml": "bundle/linux/com.tauritavern.client.metainfo.xml"
+        }
+      }
     },
     "iOS": {
       "developmentTeam": "Y82Q3U47CB"
