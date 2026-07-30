@@ -50,40 +50,47 @@
 </head>
 
 <body class="no-blur">
-    <!-- Custom titlebar for undecorated window -->
+    <!-- Custom titlebar for undecorated window (Linux/KDE Wayland) -->
     <style>
+        /* Titlebar height is exposed to the upstream layout system via the
+           --tt-inset-top contract variable so every fixed/absolute panel
+           (sheld, WorldInfo, fillLeft/Right, ...) offsets itself through
+           max(var(--tt-inset-top), 0px) instead of a hard-coded 28px. The
+           variable is only set here, on desktop; mobile sets its own safe
+           insets natively and never runs this script. */
+        :root { --tt-titlebar-height: 28px; }
         #tt-custom-titlebar {
             position: fixed;
             top: 0;
             left: 0;
             right: 0;
-            height: 28px;
-            background: rgba(30, 30, 35, 0.95);
+            height: var(--tt-titlebar-height);
+            background: var(--SmartThemeBlurTintColor, rgba(30, 30, 35, 0.95));
             display: flex;
             align-items: center;
             justify-content: space-between;
             z-index: 999999;
             -webkit-user-select: none;
             user-select: none;
-            -webkit-app-region: drag;
         }
         #tt-custom-titlebar .tt-title {
             padding-left: 10px;
             font-size: 12px;
-            color: #aaa;
+            color: var(--SmartThemeBodyColor, #aaa);
+            opacity: 0.6;
             pointer-events: none;
         }
         #tt-custom-titlebar .tt-controls {
             display: flex;
             height: 100%;
-            -webkit-app-region: no-drag;
         }
         #tt-custom-titlebar .tt-controls button {
             width: 40px;
             height: 100%;
             border: none;
             background: transparent;
-            color: #aaa;
+            color: var(--SmartThemeBodyColor, #aaa);
+            opacity: 0.6;
             font-size: 15px;
             cursor: pointer;
             display: flex;
@@ -94,38 +101,90 @@
         }
         #tt-custom-titlebar .tt-controls button:hover {
             background: rgba(255,255,255,0.1);
-            color: #ddd;
+            opacity: 0.85;
         }
         #tt-custom-titlebar .tt-controls .tt-close:hover {
             background: #e81123;
             color: #fff;
+            opacity: 1;
         }
-        body { padding-top: 28px !important; }
-        .fillLeft, .fillRight { top: 28px !important; max-height: calc(100dvh - 28px) !important; }
-        #WorldInfo { top: calc(var(--topBarBlockSize) + 28px) !important; }
-        #sheld { top: calc(var(--topBarBlockSize) + 28px) !important; height: calc(100dvh - var(--topBarBlockSize) - 28px - 1px) !important; max-height: calc(100dvh - var(--topBarBlockSize) - 28px - 1px) !important; }
+        body { padding-top: max(var(--tt-inset-top), 0px) !important; }
+        .fillLeft, .fillRight { top: max(var(--tt-inset-top), 0px) !important; max-height: calc(100dvh - max(var(--tt-inset-top), 0px)) !important; }
+        #WorldInfo { top: calc(var(--topBarBlockSize) + max(var(--tt-inset-top), 0px)) !important; }
+        #sheld { top: calc(var(--topBarBlockSize) + max(var(--tt-inset-top), 0px)) !important; height: calc(100dvh - var(--topBarBlockSize) - max(var(--tt-inset-top), 0px) - 1px) !important; max-height: calc(100dvh - var(--topBarBlockSize) - max(var(--tt-inset-top), 0px) - 1px) !important; }
     </style>
     <div id="tt-custom-titlebar" data-tauri-drag-region>
         <span class="tt-title" data-tauri-drag-region>TauriTavern</span>
         <div class="tt-controls">
-            <button class="tt-minimize" title="Minimize">&#x2500;</button>
-            <button class="tt-maximize" title="Maximize">&#x25A1;</button>
-            <button class="tt-close" title="Close">&#x2715;</button>
+            <button class="tt-minimize" type="button" aria-label="Minimize" title="Minimize">&#x2500;</button>
+            <button class="tt-maximize" type="button" aria-label="Maximize" title="Maximize">&#x25A1;</button>
+            <button class="tt-close" type="button" aria-label="Close" title="Close">&#x2715;</button>
         </div>
     </div>
     <script>
-        (function waitForTauri() {
-            if (window.__TAURI__ && window.__TAURI__.window) {
-                var w = window.__TAURI__.window.getCurrentWindow();
-                document.querySelector('.tt-minimize').onclick = function() { w.minimize(); };
-                document.querySelector('.tt-maximize').onclick = function() { w.toggleMaximize(); };
-                document.querySelector('.tt-close').onclick = function() { w.close(); };
-            } else {
-                setTimeout(waitForTauri, 200);
+        (function () {
+            var TITLEBAR_H = getComputedStyle(document.documentElement).getPropertyValue('--tt-titlebar-height').trim() || '28px';
+
+            // Expose titlebar height to the upstream layout contract so every
+            // fixed/absolute panel offsets itself via max(var(--tt-inset-top),0px).
+            // Only set on desktop; mobile injects its own safe insets natively.
+            if (!/android|iphone|ipad|ipod/i.test(navigator.userAgent || '')) {
+                document.documentElement.style.setProperty('--tt-inset-top', TITLEBAR_H);
             }
+
+            // #6 Bounded retry: give up after ~10s and hide the titlebar so a
+            // missing Tauri bridge never leaves dead, non-functional controls.
+            var attempts = 0;
+            var maxAttempts = 50; // 50 * 200ms = 10s
+            function waitForTauri() {
+                if (window.__TAURI__ && window.__TAURI__.window) {
+                    installControls();
+                } else if (++attempts < maxAttempts) {
+                    setTimeout(waitForTauri, 200);
+                } else {
+                    var bar = document.getElementById('tt-custom-titlebar');
+                    if (bar) { bar.style.display = 'none'; }
+                    document.documentElement.style.removeProperty('--tt-inset-top');
+                }
+            }
+
+            function installControls() {
+                var w = window.__TAURI__.window.getCurrentWindow();
+                var minBtn = document.querySelector('.tt-minimize');
+                var maxBtn = document.querySelector('.tt-maximize');
+                var closeBtn = document.querySelector('.tt-close');
+
+                minBtn.onclick = function () { w.minimize(); };
+                maxBtn.onclick = function () { w.toggleMaximize(); };
+                closeBtn.onclick = function () { w.close(); };
+
+                // #1 Keep the maximize glyph in sync with the real window state.
+                var RESTORE = '\u25A3'; // square with contained fill (restore)
+                var MAXIMIZE = '\u25A1'; // white square
+                function syncMaximize() {
+                    Promise.resolve(w.isMaximized()).then(function (maxed) {
+                        maxBtn.innerHTML = maxed ? RESTORE : MAXIMIZE;
+                        maxBtn.setAttribute('aria-label', maxed ? 'Restore' : 'Maximize');
+                        maxBtn.title = maxed ? 'Restore' : 'Maximize';
+                    }).catch(function () { /* ignore */ });
+                }
+                // Prefer the Window.onResized hook; fall back to the global
+                // event listener (the pattern TauriTavern itself uses).
+                if (typeof w.onResized === 'function') {
+                    w.onResized(syncMaximize);
+                } else if (window.__TAURI__.event && typeof window.__TAURI__.event.listen === 'function') {
+                    window.__TAURI__.event.listen('tauri://resize', syncMaximize);
+                }
+                syncMaximize();
+            }
+
+            waitForTauri();
         })();
-        // Resize for undecorated window: cursor feedback + drag-to-resize
-        (function() {
+
+        // Resize for undecorated window: cursor feedback + drag-to-resize.
+        // #2 Ignore the screen edge when a modal/fullscreen overlay covers the
+        // viewport so dragging inside a dialog never starts a window resize.
+        (function () {
             var BORDER = 8;
             function getResizeDir(x, y) {
                 var w = window.innerWidth, h = window.innerHeight;
@@ -141,11 +200,22 @@
                 return null;
             }
             var cursorMap = { NorthWest:'nw-resize', NorthEast:'ne-resize', SouthWest:'sw-resize', SouthEast:'se-resize', North:'n-resize', South:'s-resize', West:'w-resize', East:'e-resize' };
-            document.addEventListener('mousemove', function(e) {
+
+            function overlayActive() {
+                // SillyTavern popups are native <dialog> elements opened via
+                // showModal(); an open dialog covers the viewport and edge
+                // resize would hijack interaction inside it. This mirrors the
+                // selector SillyTavern itself uses to find the active dialog.
+                return document.querySelectorAll('dialog[open]:not([closing])').length > 0;
+            }
+
+            document.addEventListener('mousemove', function (e) {
+                if (overlayActive()) { document.body.style.cursor = ''; return; }
                 var dir = getResizeDir(e.clientX, e.clientY);
                 document.body.style.cursor = dir ? cursorMap[dir] : '';
             });
-            document.addEventListener('mousedown', function(e) {
+            document.addEventListener('mousedown', function (e) {
+                if (overlayActive()) return;
                 var dir = getResizeDir(e.clientX, e.clientY);
                 if (dir && window.__TAURI__ && window.__TAURI__.window) {
                     e.preventDefault();

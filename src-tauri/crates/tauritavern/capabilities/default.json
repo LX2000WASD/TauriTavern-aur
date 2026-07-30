@@ -8,6 +8,11 @@
   "permissions": [
     "core:default",
     "core:window:allow-destroy",
+    "core:window:allow-minimize",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-close",
+    "core:window:allow-start-dragging",
+    "core:window:allow-start-resize-dragging",
     "opener:default",
     "notification:allow-notify",
     "notification:allow-is-permission-granted",
@@ -35,11 +40,6 @@
           "path": "$DOCUMENT/**"
         }
       ]
-    },
-    "core:window:allow-minimize",
-    "core:window:allow-toggle-maximize",
-    "core:window:allow-close",
-    "core:window:allow-start-dragging",
-    "core:window:allow-start-resize-dragging"
+    }
   ]
 }
