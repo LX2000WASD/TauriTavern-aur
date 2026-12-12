@@ -1,10 +1,6 @@
 name: Dependency advisories
 
 on:
-  schedule:
-    # Thursdays 03:37 UTC (11:37 in China), away from the other scheduled
-    # workflows and the top of the hour, when GitHub delays scheduled runs most.
-    - cron: "37 3 * * 4"
   workflow_dispatch:
 
 permissions:

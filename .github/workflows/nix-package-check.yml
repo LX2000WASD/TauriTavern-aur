@@ -1,9 +1,6 @@
 name: Nix check and Flatpak refresh
 
 on:
-  schedule:
-    # Validate dev two hours before the daily Canary scheduler. GitHub cron uses UTC.
-    - cron: "0 8 * * *"
   workflow_dispatch:
 
 permissions:

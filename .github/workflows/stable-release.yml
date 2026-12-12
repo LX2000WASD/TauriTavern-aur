@@ -1,8 +1,7 @@
 name: Stable Release
 
 on:
-  release:
-    types: [published]
+  # Arch releases carry a pkgrel suffix and ship the GTK build, not upstream bundles.
   workflow_dispatch:
     inputs:
       tag:

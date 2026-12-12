@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   check-target:
-    if: github.event.pull_request.base.ref != 'dev'
+    if: github.repository == 'Darkatse/TauriTavern' && github.event.pull_request.base.ref != 'dev'
     runs-on: ubuntu-latest
     steps:
       - name: Explain the contribution policy and close the PR
