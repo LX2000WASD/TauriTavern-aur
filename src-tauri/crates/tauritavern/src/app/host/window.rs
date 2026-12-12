@@ -124,6 +124,26 @@ pub(super) fn create_main_window(
 
     let window = builder.build()?;
 
+    #[cfg(all(feature = "arch-linux", target_os = "linux", not(target_env = "ohos")))]
+    {
+        use gtk::prelude::{CssProviderExt, GtkWindowExt, StyleContextExt, WidgetExt};
+
+        // GTK must own the frame before geometry restoration and the first show.
+        let header = gtk::HeaderBar::builder()
+            .title(window_config.title.as_str())
+            .has_subtitle(false)
+            .show_close_button(true)
+            .visible(true)
+            .build();
+        let style = header.style_context();
+        style.add_class("default-decoration");
+        // Compact this header only. Larger fonts and theme buttons can still grow it.
+        let compact = gtk::CssProvider::new();
+        compact.load_from_data(b"headerbar { min-height: 28px; }")?;
+        style.add_provider(&compact, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+        window.gtk_window()?.set_titlebar(Some(&header));
+    }
+
     #[cfg(target_os = "ios")]
     // iOS needs explicit WKWebView policy for safe-area/content inset behavior
     // and JS dialogs.

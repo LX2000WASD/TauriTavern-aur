@@ -1,0 +1,39 @@
+GTK's configure event includes the header bar and shadows, but gtk_window_resize
+expects content dimensions. Use gtk_window_get_size for both the cached size
+and resize events so restoring state does not grow the window on every launch.
+
+--- a/src/platform_impl/linux/window.rs
++++ b/src/platform_impl/linux/window.rs
+@@ -336,9 +336,9 @@
+       inner_position_clone.1.store(y, Ordering::Release);
+ 
+-      let (w, h) = event.size();
+-      inner_size_clone.0.store(w as i32, Ordering::Release);
+-      inner_size_clone.1.store(h as i32, Ordering::Release);
++      let (w, h) = window.size();
++      inner_size_clone.0.store(w, Ordering::Release);
++      inner_size_clone.1.store(h, Ordering::Release);
+ 
+       let (x, y, w, h) = window
+         .window()
+         .map(|w| {
+@@ -345,7 +345,7 @@
+           let rect = w.frame_extents();
+           (rect.x(), rect.y(), rect.width(), rect.height())
+         })
+-        .unwrap_or((x, y, w as i32, h as i32));
++        .unwrap_or((x, y, w, h));
+ 
+       outer_position_clone.0.store(x, Ordering::Release);
+       outer_position_clone.1.store(y, Ordering::Release);
+--- a/src/platform_impl/linux/event_loop.rs
++++ b/src/platform_impl/linux/event_loop.rs
+@@ -622,7 +622,7 @@
+                 log::warn!("Failed to send window moved event to event channel: {}", e);
+               }
+ 
+-              let (w, h) = event.size();
++              let (w, h) = window.size();
+               if let Err(e) = tx_clone.send(Event::WindowEvent {
+                 window_id: RootWindowId(id),
+                 event: WindowEvent::Resized(

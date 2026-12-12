@@ -107,6 +107,7 @@ webview2-com = "0.39.1"
 windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage"] }
 
 [target.'cfg(all(target_os = "linux", not(target_env = "ohos")))'.dependencies]
+gtk = { version = "0.18.2", optional = true }
 webkit2gtk = "2.0.2"
 cairo-rs = { version = "0.18.5", features = ["png"] }
 
@@ -137,6 +138,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
+arch-linux = ["dep:gtk"]
 devtools-pilot = ["dep:tauri-plugin-pilot"]
 portable = []
 # The backend perf replay (tests/perf/backend.mjs).

@@ -841,6 +841,11 @@ let sessionStateFlushPromise = null;
 let sessionFlushStartedWithChatSave = false;
 
 function flushPendingSettingsSave(force = false) {
+    // Initial setup can queue a save before the user accepts the welcome dialog.
+    // Keep that work queued, but don't treat an incomplete snapshot as a failed write on exit.
+    if (!settingsReady) {
+        return null;
+    }
     if (!settingsSavePending && !force) {
         return settingsSavePromise;
     }

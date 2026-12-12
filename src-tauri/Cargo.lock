@@ -8531,6 +8531,7 @@ dependencies = [
  "chrono",
  "dispatch2",
  "dunce",
+ "gtk",
  "image",
  "jni 0.21.1",
  "libc",

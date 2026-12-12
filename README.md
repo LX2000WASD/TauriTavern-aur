@@ -1,3 +1,32 @@
+# TauriTavern · Arch Linux (AUR)
+
+这里维护 [TauriTavern](https://github.com/Darkatse/TauriTavern) 的 Arch Linux x86_64 社区构建。安装和更新请使用 AUR 包 [`tauritavern-bin`](https://aur.archlinux.org/packages/tauritavern-bin)，例如 `yay -S tauritavern-bin`。应用内的版本提示来自上游，不代表 AUR 已发布新包。
+
+**适配范围**：跟随上游稳定版，保留原有数据目录、聊天和扩展行为。只维护可复现的 Linux 桌面集成与 Arch 打包差异；通用修复优先提交上游，合入后移除本地补丁。
+
+主窗口使用紧凑的 GTK 3 标题栏。按钮布局、配色和窗口操作遵循桌面的 GTK 设置，不跟随聊天主题。网页弹窗打开时仍可操作窗口，F11 全屏不占用标题栏空间。
+
+## 构建和发布
+
+在 Arch 上准备 Rust、Node.js、pnpm、`jq`、`patch` 和 [Tauri 的 Linux 构建依赖](https://v2.tauri.app/start/prerequisites/#linux)，然后运行：
+
+```sh
+pnpm install --frozen-lockfile
+pnpm run aur:deb
+```
+
+`aur:deb` 启用 `arch-linux` 和稳定更新渠道，生成 `src-tauri/target/release/bundle/deb/` 下的二进制归档。Arch 用户安装的是 `makepkg` 生成的包，不直接安装 DEB。
+
+原生标题栏和 [Tao 尺寸补丁](packaging/arch/tao-gtk-size.patch) 一起构建。补丁只作用于本次构建，不修改 Cargo 缓存。更新 Tao 时，检查窗口重启后是否保持相同的内容尺寸；上游修复后移除补丁。普通 `tauri:build` 保留上游窗口装饰。
+
+1. 从实际构建的源码提交创建 `v<pkgver>-<pkgrel>` 标签。将本次归档放入[独立的 AUR 仓库](https://aur.archlinux.org/cgit/aur.git/tree/?h=tauritavern-bin)工作目录。
+2. 更新 `PKGBUILD` 的版本和 SHA-256，运行 `makepkg --printsrcinfo > .SRCINFO` 和 `makepkg`，验证启动、窗口操作和升级。
+3. 将同一份归档上传到 [GitHub Release](https://github.com/LX2000WASD/TauriTavern-aur/releases)，从下载地址核验后再发布 AUR 元数据。
+
+---
+
+以下为上游项目说明，其他平台的下载与支持由上游提供。
+
 <div align="center">
 
 <img src="docs/images/tauritavern-readme-hero.webp" alt="TauriTavern" width="720">

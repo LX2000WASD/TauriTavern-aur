@@ -34,6 +34,7 @@
     "tauri:dev": "node scripts/tauri-app.mjs --prepare-frontend dev",
     "tauri:dev:pilot": "node scripts/tauri-app.mjs --prepare-frontend dev --features devtools-pilot",
     "tauri:build": "node scripts/tauri-app.mjs --prepare-frontend build",
+    "aur:deb": "bash packaging/arch/build.sh",
     "tauri:build:portable": "node scripts/build-portable.mjs",
     "tauri:build:portable:skip-web": "node scripts/build-portable.mjs --skip-web-build",
     "flatpak:build": "bash packaging/flatpak/build.sh",
